@@ -3,6 +3,17 @@
   <channel>
     <title>NetDiskMount Updates</title>
     <item>
+      <title>Version 1.0.14</title>
+      <pubDate>Sat, 28 Nov 2026 13:30:00 +0800</pubDate>
+      <sparkle:version>81</sparkle:version>
+      <sparkle:shortVersionString>1.0.14</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <enclosure
+        url="https://github.com/mengyuefeitian/AutoVolume/releases/download/v1.0.14/NetDiskMount-1.0.14-arm64.dmg"
+        type="application/octet-stream"
+        sparkle:edSignature="8K5Jkx3S93JWMeIWMuEYfddIXwFLY/cWByqjyrarPpQFFIh1r5VwOwtoFmRPXfg3PiEAfF5ZcdOBVFK+IoljAw==" length="28529408" />
+    </item>
+    <item>
       <title>Version 1.0.9</title>
       <pubDate>Tue, 03 Nov 2026 17:06:37 +0800</pubDate>
       <sparkle:version>76</sparkle:version>
