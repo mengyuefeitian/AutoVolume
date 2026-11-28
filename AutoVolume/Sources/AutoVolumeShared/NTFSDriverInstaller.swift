@@ -73,10 +73,9 @@ public struct NTFSDriverInstaller {
         // produce an "invalid signature" mount failure.
         //
         // Order matters:
-        //  1. bootout the daemon FIRST, before touching any file on disk.
-        //  2. only run the FUSE-T pkg installer if FUSE-T isn't already present (guarded by
-        //     its own uninstall-marker file) — the installer itself is not safe to force on
-        //     every reinstall.
+        //  1. Ensure the exact bundled FUSE-T library is available and signed before stopping
+        //     the helper. A failed prerequisite must leave the old helper running.
+        //  2. bootout the daemon before replacing any of its binaries.
         //  3. write every binary/dylib/plist to a sibling `.new` path, chown/chmod that new
         //     inode, then atomically `mv -f` it onto the real destination. This replaces the
         //     directory entry instead of the bytes an already-open file descriptor points to.
@@ -86,9 +85,14 @@ public struct NTFSDriverInstaller {
         //     every step before it (including bootstrap) succeeded.
         let shellCommand = """
         set -e
+        fuse_lib='/Library/Application Support/fuse-t/lib/libfuse-t-1.2.7.dylib'
+        [ -r "$fuse_lib" ] || installer -pkg '\(shellEscaped(bundledInstallerPkgPath))' -target /
+        [ -r "$fuse_lib" ] || { echo 'FUSE-T 1.2.7 dynamic library is missing' >&2; exit 1; }
+        codesign --verify --strict "$fuse_lib"
         launchctl bootout system '\(shellEscaped(NTFSHelperSocket.daemonPlistInstallPath))' 2>/dev/null || true
-        [ -f '\(shellEscaped(fuseTMarkerPath))' ] || installer -pkg '\(shellEscaped(bundledInstallerPkgPath))' -target /
         mkdir -p '\(shellEscaped(driverDir))'
+        ln -sfn "$fuse_lib" '\(shellEscaped(NTFSDriverPaths.fuseTLibraryPath)).new'
+        mv -f '\(shellEscaped(NTFSDriverPaths.fuseTLibraryPath)).new' '\(shellEscaped(NTFSDriverPaths.fuseTLibraryPath))'
         \(atomicInstallStep(source: bundledNTFS3GPath, destination: NTFSDriverPaths.ntfs3gExecutablePath, mode: "755"))
         \(atomicInstallStep(source: bundledNTFS3GDylibPath, destination: NTFSDriverPaths.ntfs3gDylibPath, mode: "644"))
         \(atomicInstallStep(source: bundledSharedDylibPath, destination: NTFSDriverPaths.sharedLibraryPath, mode: "644"))

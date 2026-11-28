@@ -1,3 +1,40 @@
+# NetDiskMount 1.0.14 Release Notes
+
+NTFS read-write mounting now finds the FUSE-T library installed with the bundled driver.
+
+- **Fix:** the bundled NTFS-3G executable previously looked for `libfuse-t.dylib` in `/usr/local/lib`, while FUSE-T installed a versioned library under `/Library/Application Support/fuse-t/lib`. The installer now ensures and verifies the bundled FUSE-T version before restarting the helper, links it into the private driver directory, and the executable searches only that directory.
+- After installing this version, launch NetDiskMount and reconnect the NTFS disk to trigger the agent and helper update. Confirm the disk is mounted read-write before copying important files.
+
+---
+
+# NetDiskMount 1.0.12–1.0.13 Internal Builds
+
+Earlier NTFS loader test builds were not distributed. The final installation and library-loading fixes are in 1.0.14.
+
+---
+
+# NetDiskMount 1.0.11 Release Notes
+
+Settings recovers immediately when the appearance or backdrop changes.
+
+- **Fix:** after switching between dark and light (or moving a Settings / add-edit window over a differently coloured page), the glass could stay washed out until the window was clicked. `NSGlassEffectView` caches the material recipe built from its tint, and a dynamic `NSColor` was only resolved when that recipe was first built. The tint is now resolved to a concrete colour for the current appearance and rebuilt on appearance, window-key and app-activation changes, with the SwiftUI content redrawn alongside it. No click needed.
+- The tinted Liquid Glass look from 1.0.10 is unchanged; volume list and network-mount behaviour are untouched.
+
+Upgrade: in-app update, or the DMG below.
+
+---
+
+# NetDiskMount 1.0.10 Release Notes
+
+Settings stays readable over bright backgrounds.
+
+- **Fix:** a floating Settings or add/edit window could wash out and lose text contrast when a white page sat behind it. Liquid Glass samples the pixels behind the window, while text colours follow the system appearance — in Dark mode that meant white text on a bright surface. Both windows now tint the glass toward a neutral colour that follows the appearance, keeping contrast stable without an opaque backing.
+- The Liquid Glass look is kept; the volume list and network-mount behaviour are unchanged.
+
+Upgrade: in-app update, or the DMG below.
+
+---
+
 # NetDiskMount 1.0.9 Release Notes
 
 Glass windows no longer turn grey after running a while.

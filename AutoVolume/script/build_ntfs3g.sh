@@ -72,7 +72,12 @@ for bin in "$OUT/ntfs-3g" "$OUT/libntfs-3g.89.dylib"; do
   old_fuse="$(otool -L "$bin" | awk '/libfuse-t/{print $1}')"
   [[ "$old_fuse" == "@rpath/libfuse-t.dylib" ]] || install_name_tool -change "$old_fuse" @rpath/libfuse-t.dylib "$bin"
 done
-otool -l "$OUT/ntfs-3g" | grep -q "path $FUSE_LIB" || install_name_tool -add_rpath "$FUSE_LIB" "$OUT/ntfs-3g"
+for bin in "$OUT/ntfs-3g" "$OUT/libntfs-3g.89.dylib"; do
+  if otool -l "$bin" | grep -q "path $FUSE_LIB "; then
+    install_name_tool -delete_rpath "$FUSE_LIB" "$bin"
+  fi
+  otool -l "$bin" | grep -q 'path @loader_path ' || install_name_tool -add_rpath @loader_path "$bin"
+done
 chmod +x "$OUT/ntfs-3g"
 echo "Built:"; for b in "$OUT/ntfs-3g" "$OUT/libntfs-3g.89.dylib"; do
   echo "$(basename "$b") $(lipo -archs "$b") minos=$(otool -l "$b" | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/{print $2; exit}')"; done

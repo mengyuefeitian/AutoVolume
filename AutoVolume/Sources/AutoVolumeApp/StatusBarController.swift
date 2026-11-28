@@ -242,7 +242,11 @@ private final class EditorWindowController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: true
         )
-        if !GlassWindow.install(NSHostingView(rootView: root), in: editorWindow) {
+        if !GlassWindow.install(
+            NSHostingView(rootView: root),
+            in: editorWindow,
+            legibleText: true
+        ) {
             editorWindow.contentViewController = NSHostingController(rootView: root)
         }
         editorWindow.delegate = self
@@ -317,7 +321,11 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: true
         )
-        if !GlassWindow.install(NSHostingView(rootView: root), in: settingsWindow) {
+        if !GlassWindow.install(
+            NSHostingView(rootView: root),
+            in: settingsWindow,
+            legibleText: true
+        ) {
             settingsWindow.contentViewController = NSHostingController(rootView: root)
         }
         settingsWindow.delegate = self

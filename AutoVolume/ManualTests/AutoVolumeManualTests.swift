@@ -1898,6 +1898,9 @@ func testNTFSDriverInstallerBuildsSingleAdminPrivilegedInstallPlan() throws {
     try expect(script.contains(NTFSHelperSocket.helperInstallPath), "Install plan must copy the helper to its install path")
     try expect(script.contains(NTFSHelperSocket.daemonPlistInstallPath), "Install plan must copy the LaunchDaemon plist to its install path")
     try expect(script.contains(NTFSDriverPaths.sharedLibraryPath), "Install plan must copy AutoVolumeShared's dylib next to the driver so the standalone helper can load it")
+    try expect(script.contains("libfuse-t.dylib"), "Install plan must link FUSE-T's installed dylib next to ntfs-3g")
+    try expect(script.contains("/Library/Application Support/fuse-t/lib/libfuse-t-1.2.7.dylib"), "Install plan must use the exact library shipped by the bundled FUSE-T package")
+    try expect(script.contains("codesign --verify --strict"), "Install plan must verify the installed FUSE-T library before linking it into the root driver's search path")
     try expect(script.contains("launchctl bootstrap system"), "Install plan must bootstrap the LaunchDaemon")
     try expect(script.contains("launchctl bootout system"), "Install plan must unload any existing LaunchDaemon registration before bootstrapping, to be idempotent")
     try expect(
@@ -1906,9 +1909,8 @@ func testNTFSDriverInstallerBuildsSingleAdminPrivilegedInstallPlan() throws {
     )
 
     // Critical 1 (final review): reinstall must not modify live signed binaries in place.
-    // bootout must be the very first command (before the FUSE-T installer guard or any
-    // cp/mv of a driver artifact), the FUSE-T installer must be skipped when already
-    // installed, and every binary/dylib/plist destination must be written atomically via
+    // The required FUSE-T library must be available before bootout, so a package failure
+    // cannot leave the existing helper stopped. Every binary/dylib/plist destination is written atomically via
     // `cp -> .new` then `mv -f` rather than overwritten in place.
     let firstCpRange = script.range(of: "cp '")
     try expect(firstCpRange != nil, "Install plan must copy at least one driver artifact")
@@ -1917,12 +1919,12 @@ func testNTFSDriverInstallerBuildsSingleAdminPrivilegedInstallPlan() throws {
         "Install plan must bootout the LaunchDaemon before copying any driver artifact"
     )
     try expect(
-        script.contains("[ -f '/Library/Application Support/fuse-t/uninstall.sh' ] || installer -pkg"),
-        "Install plan must guard the FUSE-T installer with the marker-file test so it is skipped when already installed"
+        script.contains("|| installer -pkg"),
+        "Install plan must install the bundled FUSE-T version when its library is missing"
     )
     try expect(
-        script.range(of: "launchctl bootout")!.lowerBound < script.range(of: "installer -pkg")!.lowerBound,
-        "Install plan must bootout the LaunchDaemon before running the FUSE-T installer"
+        script.range(of: "installer -pkg")!.lowerBound < script.range(of: "launchctl bootout")!.lowerBound,
+        "Install plan must finish the FUSE-T prerequisite before stopping the existing helper"
     )
     for destination in [
         NTFSDriverPaths.ntfs3gExecutablePath,

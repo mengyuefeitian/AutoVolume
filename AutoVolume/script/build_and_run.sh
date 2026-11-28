@@ -227,6 +227,14 @@ ditto "$SPARKLE_XCFW/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framew
 mkdir -p "$APP/Contents/Resources/NTFSDriver"
 cp "$NTFS_DRIVER_SRC/ntfs-3g" "$APP/Contents/Resources/NTFSDriver/ntfs-3g"
 cp "$NTFS_DRIVER_SRC/libntfs-3g.89.dylib" "$APP/Contents/Resources/NTFSDriver/libntfs-3g.89.dylib"
+for ntfs_binary in "$APP/Contents/Resources/NTFSDriver/ntfs-3g" "$APP/Contents/Resources/NTFSDriver/libntfs-3g.89.dylib"; do
+  if otool -l "$ntfs_binary" | grep -q 'path /usr/local/lib '; then
+    install_name_tool -delete_rpath /usr/local/lib "$ntfs_binary"
+  fi
+  if ! otool -l "$ntfs_binary" | grep -q 'path @loader_path '; then
+    install_name_tool -add_rpath @loader_path "$ntfs_binary"
+  fi
+done
 cp "$ROOT/Resources/NTFSDriver/fuse-t-installer.pkg" "$APP/Contents/Resources/NTFSDriver/fuse-t-installer.pkg"
 cp "$ROOT/Resources/NTFSDriver/LICENSE-ntfs-3g.txt" "$APP/Contents/Resources/NTFSDriver/LICENSE-ntfs-3g.txt"
 cp "$ROOT/Resources/NTFSDriver/LICENSE-fuse-t.txt" "$APP/Contents/Resources/NTFSDriver/LICENSE-fuse-t.txt"
@@ -237,6 +245,7 @@ cp "$ROOT/Resources/com.autovolume.ntfshelper.newsyslog.conf" "$APP/Contents/Res
 
 codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/Frameworks/libAutoVolumeShared.dylib"
 codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/Resources/NetDiskMountAgent"
+codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/Resources/NTFSDriver/libntfs-3g.89.dylib"
 codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/Resources/NTFSDriver/ntfs-3g"
 codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/Resources/NTFSPrivilegedHelper"
 

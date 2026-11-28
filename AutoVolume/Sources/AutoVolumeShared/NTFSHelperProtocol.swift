@@ -4,6 +4,7 @@ public enum NTFSDriverPaths {
     public static let installDirectory = "/Library/PrivilegedHelperTools/com.autovolume.ntfsdriver"
     public static var ntfs3gExecutablePath: String { installDirectory + "/ntfs-3g" }
     public static var ntfs3gDylibPath: String { installDirectory + "/libntfs-3g.89.dylib" }
+    public static var fuseTLibraryPath: String { installDirectory + "/libfuse-t.dylib" }
     /// `NTFSPrivilegedHelper` links against `AutoVolumeShared`; since it runs standalone
     /// as a LaunchDaemon (not from inside the app bundle), a copy of the shared dylib is
     /// installed alongside the driver so its rpath can resolve it at load time.
