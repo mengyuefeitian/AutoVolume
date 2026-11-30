@@ -3,6 +3,17 @@
   <channel>
     <title>NetDiskMount Updates (Intel x86_64)</title>
     <item>
+      <title>Version 1.0.24</title>
+      <pubDate>Mon, 30 Nov 2026 19:37:27 +0800</pubDate>
+      <sparkle:version>91</sparkle:version>
+      <sparkle:shortVersionString>1.0.24</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <enclosure
+        url="https://github.com/mengyuefeitian/AutoVolume/releases/download/v1.0.24/NetDiskMount-1.0.24-x86_64.dmg"
+        type="application/octet-stream"
+        sparkle:edSignature="egOxWoytvyTUeMIXAZfgA9MqoysfiywaVILh7lRWQCtr3zA/e9zZW3Dbr4yd7WiwfS9rZ6g0CI0AcmBr/3VhAw==" length="29277527" />
+    </item>
+    <item>
       <title>Version 1.0.14</title>
       <pubDate>Sat, 28 Nov 2026 13:30:01 +0800</pubDate>
       <sparkle:version>81</sparkle:version>
