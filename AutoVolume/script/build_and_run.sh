@@ -60,6 +60,11 @@ if [[ "$(lipo -archs "$NTFS_DRIVER_SRC/ntfs-3g")" != *"$TARGET_ARCH"* ]]; then
   echo "error: $NTFS_DRIVER_SRC/ntfs-3g has no $TARGET_ARCH slice — rebuild the driver for this arch" >&2
   exit 1
 fi
+MACFUSE_DRIVER_SRC="$ROOT/Resources/NTFSDriverMacFUSE/$TARGET_ARCH"
+for ntfs_binary in "$MACFUSE_DRIVER_SRC/ntfs-3g" "$MACFUSE_DRIVER_SRC/libntfs-3g.89.dylib"; do
+  [[ -f "$ntfs_binary" ]] || { echo "error: missing $ntfs_binary — run TARGET_ARCH=$TARGET_ARCH script/build_ntfs3g_macfuse.sh" >&2; exit 1; }
+  [[ "$(lipo -archs "$ntfs_binary")" == *"$TARGET_ARCH"* ]] || { echo "error: wrong architecture in $ntfs_binary" >&2; exit 1; }
+done
 
 # Each arch publishes to its own Sparkle feed so an Intel Mac is never offered
 # an arm64 build (and vice versa). appcast.xml remains the arm64 feed to keep
@@ -92,16 +97,7 @@ pkill -f "$APP/Contents/MacOS/NetDiskMount" 2>/dev/null || true
 
 mkdir -p "$BUILD/shared" "$BUILD/tests" "$ROOT/dist"
 
-swiftc \
-  -target "$TARGET_ARCH-apple-macosx14.0" \
-  -enable-testing \
-  -emit-module \
-  -emit-library \
-  -module-name AutoVolumeShared \
-  -emit-module-path "$BUILD/shared/AutoVolumeShared.swiftmodule" \
-  -Xlinker -install_name \
-  -Xlinker @rpath/libAutoVolumeShared.dylib \
-  -o "$BUILD/shared/libAutoVolumeShared.dylib" \
+SHARED_SOURCES=(
   Sources/AutoVolumeShared/Localization.swift \
   Sources/AutoVolumeShared/Localization+Tables.swift \
   Sources/AutoVolumeShared/Models.swift \
@@ -130,6 +126,9 @@ swiftc \
   Sources/AutoVolumeShared/NTFSMountFailureClassifier.swift \
   Sources/AutoVolumeShared/NTFSDriverInstaller.swift \
   Sources/AutoVolumeShared/NTFSHelperClient.swift \
+  Sources/AutoVolumeShared/NTFSDescriptorTransfer.swift \
+  Sources/AutoVolumeShared/NTFSLocalDevicePolicy.swift \
+  Sources/AutoVolumeShared/NTFSLocalMountRunner.swift \
   Sources/AutoVolumeShared/FullDiskAccessChecker.swift \
   Sources/AutoVolumeShared/NTFSRemountDebouncer.swift \
   Sources/AutoVolumeShared/NTFSAutoMountService.swift \
@@ -139,6 +138,29 @@ swiftc \
   Sources/AutoVolumeShared/MountPointRules.swift \
   Sources/AutoVolumeShared/UpdateFeeds.swift \
   Sources/AutoVolumeShared/NFSExports.swift
+)
+
+swiftc \
+  -target "$TARGET_ARCH-apple-macosx14.0" \
+  -enable-testing \
+  -emit-module \
+  -emit-library \
+  -module-name AutoVolumeShared \
+  -emit-module-path "$BUILD/shared/AutoVolumeShared.swiftmodule" \
+  -Xlinker -install_name \
+  -Xlinker @rpath/libAutoVolumeShared.dylib \
+  -o "$BUILD/shared/libAutoVolumeShared.dylib" \
+  "${SHARED_SOURCES[@]}"
+
+# The Agent has a hardened runtime and is authorized to receive a raw NTFS
+# descriptor. Link its shared code statically so a writable app-bundle dylib
+# cannot be substituted before that authorization check.
+swiftc \
+  -target "$TARGET_ARCH-apple-macosx14.0" \
+  -emit-library -static \
+  -module-name AutoVolumeShared \
+  -o "$BUILD/shared/libAutoVolumeShared.a" \
+  "${SHARED_SOURCES[@]}"
 
 swiftc \
   -target "$TARGET_ARCH-apple-macosx14.0" \
@@ -155,8 +177,7 @@ swiftc \
 swiftc \
   -target "$TARGET_ARCH-apple-macosx14.0" \
   -I "$BUILD/shared" \
-  -L "$BUILD/shared" \
-  -lAutoVolumeShared \
+  "$BUILD/shared/libAutoVolumeShared.a" \
   -framework DiskArbitration \
   -framework Network \
   -framework SystemConfiguration \
@@ -167,6 +188,7 @@ swiftc \
   Sources/AutoVolumeAgent/NetworkPathWatcher.swift \
   Sources/AutoVolumeAgent/ServerReachabilityWatcher.swift \
   Sources/AutoVolumeAgent/MountedVolumeWatcher.swift \
+  Sources/AutoVolumeAgent/NTFSLocalClaimCoordinator.swift \
   Sources/AutoVolumeAgent/ScreenUnlockWatcher.swift \
   Sources/AutoVolumeAgent/main.swift
 
@@ -176,11 +198,14 @@ swiftc \
   -L "$BUILD/shared" \
   -lAutoVolumeShared \
   -framework SystemConfiguration \
+  -framework DiskArbitration \
+  -framework Security \
   -Xlinker -rpath \
   -Xlinker @executable_path/../Frameworks \
   -Xlinker -rpath \
   -Xlinker /Library/PrivilegedHelperTools/com.autovolume.ntfsdriver \
   -o "$BUILD/NTFSPrivilegedHelper" \
+  Sources/AutoVolumeNTFSHelper/NTFSLocalPreparation.swift \
   Sources/AutoVolumeNTFSHelper/main.swift
 
 swiftc \
@@ -238,15 +263,21 @@ done
 cp "$ROOT/Resources/NTFSDriver/fuse-t-installer.pkg" "$APP/Contents/Resources/NTFSDriver/fuse-t-installer.pkg"
 cp "$ROOT/Resources/NTFSDriver/LICENSE-ntfs-3g.txt" "$APP/Contents/Resources/NTFSDriver/LICENSE-ntfs-3g.txt"
 cp "$ROOT/Resources/NTFSDriver/LICENSE-fuse-t.txt" "$APP/Contents/Resources/NTFSDriver/LICENSE-fuse-t.txt"
+mkdir -p "$APP/Contents/Resources/NTFSDriverMacFUSE"
+cp "$MACFUSE_DRIVER_SRC/ntfs-3g" "$APP/Contents/Resources/NTFSDriverMacFUSE/ntfs-3g"
+cp "$MACFUSE_DRIVER_SRC/libntfs-3g.89.dylib" "$APP/Contents/Resources/NTFSDriverMacFUSE/libntfs-3g.89.dylib"
+cp "$ROOT/Resources/NTFSDriver/LICENSE-ntfs-3g.txt" "$APP/Contents/Resources/NTFSDriverMacFUSE/LICENSE-ntfs-3g.txt"
 chmod +x "$APP/Contents/Resources/NTFSDriver/ntfs-3g"
 cp "$BUILD/NTFSPrivilegedHelper" "$APP/Contents/Resources/NTFSPrivilegedHelper"
 cp "$ROOT/Resources/com.autovolume.ntfshelper.plist" "$APP/Contents/Resources/com.autovolume.ntfshelper.plist"
 cp "$ROOT/Resources/com.autovolume.ntfshelper.newsyslog.conf" "$APP/Contents/Resources/com.autovolume.ntfshelper.newsyslog.conf"
 
 codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/Frameworks/libAutoVolumeShared.dylib"
-codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/Resources/NetDiskMountAgent"
+codesign --force --options runtime --sign "$SIGN_IDENTITY" "$APP/Contents/Resources/NetDiskMountAgent"
 codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/Resources/NTFSDriver/libntfs-3g.89.dylib"
 codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/Resources/NTFSDriver/ntfs-3g"
+codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/Resources/NTFSDriverMacFUSE/libntfs-3g.89.dylib"
+codesign --force --options runtime --entitlements "$ROOT/Resources/NTFSDriverMacFUSE/ntfs3g.entitlements" --sign "$SIGN_IDENTITY" "$APP/Contents/Resources/NTFSDriverMacFUSE/ntfs-3g"
 codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/Resources/NTFSPrivilegedHelper"
 
 codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Installer.xpc"

@@ -5,6 +5,9 @@ public enum NTFSDriverPaths {
     public static var ntfs3gExecutablePath: String { installDirectory + "/ntfs-3g" }
     public static var ntfs3gDylibPath: String { installDirectory + "/libntfs-3g.89.dylib" }
     public static var fuseTLibraryPath: String { installDirectory + "/libfuse-t.dylib" }
+    public static var localInstallDirectory: String { installDirectory + "/macfuse" }
+    public static var localNTFS3GPath: String { localInstallDirectory + "/ntfs-3g" }
+    public static var localNTFS3GDylibPath: String { localInstallDirectory + "/libntfs-3g.89.dylib" }
     /// `NTFSPrivilegedHelper` links against `AutoVolumeShared`; since it runs standalone
     /// as a LaunchDaemon (not from inside the app bundle), a copy of the shared dylib is
     /// installed alongside the driver so its rpath can resolve it at load time.
@@ -28,6 +31,8 @@ public enum NTFSHelperSocket {
 public enum NTFSHelperAction: String, Codable, Equatable {
     case mount
     case unmount
+    case unmountLocal
+    case prepareLocalMount
     /// Probes whether this daemon's process has Full Disk Access, independent of any
     /// particular volume — see `checkFullDiskAccess()` in `NTFSPrivilegedHelper/main.swift`.
     case checkFullDiskAccess
@@ -44,12 +49,20 @@ public struct NTFSHelperRequest: Codable, Equatable {
     /// first place, not because it's guaranteed to. `nil` for `.unmount` requests, which don't
     /// need it.
     public var volumeName: String?
+    /// The exact FSKit source recorded when this local mount was created.
+    public var mountSource: String?
+    /// Agent-observed IOMedia identity for the physical partition.
+    public var expectedMediaRegistryID: UInt64?
 
-    public init(action: NTFSHelperAction, devicePath: String? = nil, mountPoint: String, volumeName: String? = nil) {
+    public init(action: NTFSHelperAction, devicePath: String? = nil, mountPoint: String,
+                volumeName: String? = nil, mountSource: String? = nil,
+                expectedMediaRegistryID: UInt64? = nil) {
         self.action = action
         self.devicePath = devicePath
         self.mountPoint = mountPoint
         self.volumeName = volumeName
+        self.mountSource = mountSource
+        self.expectedMediaRegistryID = expectedMediaRegistryID
     }
 
     public static func checkFullDiskAccess() -> NTFSHelperRequest {
@@ -66,11 +79,15 @@ public struct NTFSHelperResponse: Codable, Equatable {
     /// user-facing notice explaining why a hibernation state was cleared automatically, instead
     /// of silently discarding Windows session state with no record of it.
     public var recoveredFromHibernation: Bool
+    /// Identifies a verified local FSKit mount after a successful user-session launch.
+    public var mountSource: String?
 
-    public init(success: Bool, message: String = "", recoveredFromHibernation: Bool = false) {
+    public init(success: Bool, message: String = "", recoveredFromHibernation: Bool = false,
+                mountSource: String? = nil) {
         self.success = success
         self.message = message
         self.recoveredFromHibernation = recoveredFromHibernation
+        self.mountSource = mountSource
     }
 }
 
@@ -108,8 +125,15 @@ public enum NTFSHelperRequestValidator {
         guard request.mountPoint.hasPrefix("/Volumes/") else {
             return "mountPoint must be under /Volumes"
         }
-        if request.action == .mount, request.devicePath == nil {
+        if (request.action == .mount || request.action == .prepareLocalMount), request.devicePath == nil {
             return "devicePath is required for mount"
+        }
+        if request.action == .unmountLocal {
+            guard let source = request.mountSource,
+                  source.range(of: #"^/dev/disk[0-9]+s[0-9]+$"#,
+                               options: .regularExpression) != nil else {
+                return "mountSource is required for local unmount"
+            }
         }
         return nil
     }

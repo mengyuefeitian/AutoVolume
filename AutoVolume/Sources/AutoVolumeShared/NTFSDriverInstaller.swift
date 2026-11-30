@@ -5,21 +5,38 @@ public struct NTFSDriverInstaller {
     private let fuseTMarkerPath: String
     private let versionStampPath: String
     private let daemonPlistPath: String
+    private let macFUSEInfoPlistPath: String
+    private let macFUSELibraryPath: String
 
     public init(
         fileManager: FileManager = .default,
         fuseTMarkerPath: String = "/Library/Application Support/fuse-t/uninstall.sh",
         versionStampPath: String = NTFSDriverPaths.versionStampPath,
-        daemonPlistPath: String = NTFSHelperSocket.daemonPlistInstallPath
+        daemonPlistPath: String = NTFSHelperSocket.daemonPlistInstallPath,
+        macFUSEInfoPlistPath: String = "/Library/Filesystems/macfuse.fs/Contents/Info.plist",
+        macFUSELibraryPath: String = "/usr/local/lib/libfuse.2.dylib"
     ) {
         self.fileManager = fileManager
         self.fuseTMarkerPath = fuseTMarkerPath
         self.versionStampPath = versionStampPath
         self.daemonPlistPath = daemonPlistPath
+        self.macFUSEInfoPlistPath = macFUSEInfoPlistPath
+        self.macFUSELibraryPath = macFUSELibraryPath
     }
 
     public func isFUSETInstalled() -> Bool {
         fileManager.fileExists(atPath: fuseTMarkerPath)
+    }
+
+    public func isMacFUSELocalAvailable() -> Bool {
+        let system = ProcessInfo.processInfo.operatingSystemVersion
+        guard system.majorVersion > 15 ||
+              (system.majorVersion == 15 && system.minorVersion >= 4) else { return false }
+        guard fileManager.fileExists(atPath: macFUSELibraryPath),
+              let data = try? Data(contentsOf: URL(fileURLWithPath: macFUSEInfoPlistPath)),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let version = plist["CFBundleShortVersionString"] as? String else { return false }
+        return version.compare("5.5.0", options: .numeric) != .orderedAscending
     }
 
     public func isHelperInstalled() -> Bool {
@@ -49,8 +66,11 @@ public struct NTFSDriverInstaller {
         bundledNTFS3GPath: String,
         bundledNTFS3GDylibPath: String,
         bundledSharedDylibPath: String,
+        bundledLocalNTFS3GPath: String? = nil,
+        bundledLocalNTFS3GDylibPath: String? = nil,
         bundledNewsyslogConfPath: String? = nil,
-        bundleBuild: String = "0"
+        bundleBuild: String = "0",
+        requiresFuseT: Bool = true
     ) -> CommandPlan {
         let driverDir = NTFSDriverPaths.installDirectory
         let newsyslogStep: String
@@ -83,18 +103,39 @@ public struct NTFSDriverInstaller {
         //  5. write the build stamp LAST, only after bootstrap has actually succeeded — `set
         //     -e` aborts the whole script on any earlier failure, so the stamp only lands when
         //     every step before it (including bootstrap) succeeded.
-        let shellCommand = """
-        set -e
+        let fuseTSteps = requiresFuseT ? """
         fuse_lib='/Library/Application Support/fuse-t/lib/libfuse-t-1.2.7.dylib'
         [ -r "$fuse_lib" ] || installer -pkg '\(shellEscaped(bundledInstallerPkgPath))' -target /
         [ -r "$fuse_lib" ] || { echo 'FUSE-T 1.2.7 dynamic library is missing' >&2; exit 1; }
         codesign --verify --strict "$fuse_lib"
-        launchctl bootout system '\(shellEscaped(NTFSHelperSocket.daemonPlistInstallPath))' 2>/dev/null || true
-        mkdir -p '\(shellEscaped(driverDir))'
+        """ : ""
+        let fuseTDriverSteps = requiresFuseT ? """
         ln -sfn "$fuse_lib" '\(shellEscaped(NTFSDriverPaths.fuseTLibraryPath)).new'
         mv -f '\(shellEscaped(NTFSDriverPaths.fuseTLibraryPath)).new' '\(shellEscaped(NTFSDriverPaths.fuseTLibraryPath))'
         \(atomicInstallStep(source: bundledNTFS3GPath, destination: NTFSDriverPaths.ntfs3gExecutablePath, mode: "755"))
         \(atomicInstallStep(source: bundledNTFS3GDylibPath, destination: NTFSDriverPaths.ntfs3gDylibPath, mode: "644"))
+        """ : ""
+        let localDriverSteps: String
+        if let bundledLocalNTFS3GPath, let bundledLocalNTFS3GDylibPath {
+            localDriverSteps = """
+            mkdir -p '\(shellEscaped(NTFSDriverPaths.localInstallDirectory))'
+            chown root:wheel '\(shellEscaped(NTFSDriverPaths.localInstallDirectory))'
+            chmod 755 '\(shellEscaped(NTFSDriverPaths.localInstallDirectory))'
+            \(atomicInstallStep(source: bundledLocalNTFS3GPath, destination: NTFSDriverPaths.localNTFS3GPath, mode: "755"))
+            \(atomicInstallStep(source: bundledLocalNTFS3GDylibPath, destination: NTFSDriverPaths.localNTFS3GDylibPath, mode: "644"))
+            codesign --verify --strict '\(shellEscaped(NTFSDriverPaths.localNTFS3GPath))'
+            codesign --verify --strict '\(shellEscaped(NTFSDriverPaths.localNTFS3GDylibPath))'
+            """
+        } else {
+            localDriverSteps = ""
+        }
+        let shellCommand = """
+        set -e
+        \(fuseTSteps)
+        launchctl bootout system '\(shellEscaped(NTFSHelperSocket.daemonPlistInstallPath))' 2>/dev/null || true
+        mkdir -p '\(shellEscaped(driverDir))'
+        \(fuseTDriverSteps)
+        \(localDriverSteps)
         \(atomicInstallStep(source: bundledSharedDylibPath, destination: NTFSDriverPaths.sharedLibraryPath, mode: "644"))
         \(atomicInstallStep(source: bundledHelperExecutablePath, destination: NTFSHelperSocket.helperInstallPath, mode: "544"))
         \(atomicInstallStep(source: bundledDaemonPlistPath, destination: NTFSHelperSocket.daemonPlistInstallPath, mode: "644"))\(newsyslogStep)

@@ -1,0 +1,157 @@
+diff --git a/libntfs-3g/unix_io.c b/libntfs-3g/unix_io.c
+index 5495a6a..b7c322c 100644
+--- a/libntfs-3g/unix_io.c
++++ b/libntfs-3g/unix_io.c
+@@ -63,6 +63,7 @@
+ #include "device.h"
+ #include "logging.h"
+ #include "misc.h"
++#include "../src/ntfs-3g_fd.h"
+ 
+ #define DEV_FD(dev)	(*(int *)dev->d_private)
+ 
+@@ -119,12 +120,15 @@ static int ntfs_device_unix_io_open(struct ntfs_device *dev, int flags)
+ 	struct flock flk;
+ 	struct stat sbuf;
+ 	int err;
++	int inherited_fd = ntfs_inherited_fd_source(dev->d_name) ?
++		atoi(dev->d_name + 8) : -1;
+ 
+ 	if (NDevOpen(dev)) {
+ 		errno = EBUSY;
+ 		return -1;
+ 	}
+-	if (stat(dev->d_name, &sbuf)) {
++	if (inherited_fd >= 0 ? fstat(inherited_fd, &sbuf) :
++		stat(dev->d_name, &sbuf)) {
+ 		ntfs_log_perror("Failed to access '%s'", dev->d_name);
+ 		return -1;
+ 	}
+@@ -140,7 +144,21 @@ static int ntfs_device_unix_io_open(struct ntfs_device *dev, int flags)
+ 	 */ 
+ 	if (!NDevBlock(dev) && (flags & O_RDWR) == O_RDWR)
+ 		flags |= O_EXCL;
+-	*(int*)dev->d_private = open(dev->d_name, flags);
++	if (inherited_fd >= 0) {
++		int source_flags = fcntl(inherited_fd, F_GETFL);
++		if (source_flags < 0 ||
++			(((flags & O_ACCMODE) == O_RDWR) &&
++			 ((source_flags & O_ACCMODE) != O_RDWR))) {
++			errno = EACCES;
++			*(int*)dev->d_private = -1;
++		} else {
++			/* /dev/fd/N can recheck device-node permissions for a
++			 * non-root process. Duplicate the already-authorized handle. */
++			*(int*)dev->d_private = dup(inherited_fd);
++		}
++	} else {
++		*(int*)dev->d_private = open(dev->d_name, flags);
++	}
+ 	if (*(int*)dev->d_private == -1) {
+ 		err = errno;
+ 			/* if permission error and rw, retry read-only */
+diff --git a/src/Makefile.am b/src/Makefile.am
+index 297f0c0..ea717c8 100644
+--- a/src/Makefile.am
++++ b/src/Makefile.am
+@@ -7,8 +7,8 @@ if FUSE_INTERNAL
+ FUSE_CFLAGS = -I$(top_srcdir)/include/fuse-lite
+ FUSE_LIBS   = $(top_builddir)/libfuse-lite/libfuse-lite.la
+ else
+-FUSE_CFLAGS = -I/usr/local/include/fuse -D_FILE_OFFSET_BITS=64
+-FUSE_LIBS   = -lfuse-t
++FUSE_CFLAGS = -I$(MACFUSE_INCLUDE) -D_FILE_OFFSET_BITS=64
++FUSE_LIBS   = -L$(MACFUSE_LIB) -lfuse
+ endif
+ 
+ if !DISABLE_PLUGINS
+diff --git a/src/ntfs-3g.c b/src/ntfs-3g.c
+index 820733e..f5488c5 100644
+--- a/src/ntfs-3g.c
++++ b/src/ntfs-3g.c
+@@ -110,6 +110,7 @@
+ #include "plugin.h"
+ 
+ #include "ntfs-3g_common.h"
++#include "ntfs-3g_fd.h"
+ 
+ /*
+  *	The following permission checking modes are governed by
+@@ -4446,7 +4447,7 @@ int main(int argc, char *argv[])
+ #endif
+ 
+ #ifndef FUSE_INTERNAL
+-	if (getuid() && ctx->blkdev) {
++	if (getuid() && ctx->blkdev && !ntfs_inherited_fd_source(opts.device)) {
+ 		ntfs_log_error("%s", unpriv_fuseblk_msg);
+ 		err = NTFS_VOLUME_NO_PRIVILEGE;
+ 		goto err2;
+diff --git a/src/ntfs-3g_common.c b/src/ntfs-3g_common.c
+index 29021df..9876ca7 100644
+--- a/src/ntfs-3g_common.c
++++ b/src/ntfs-3g_common.c
+@@ -55,6 +55,7 @@
+ #include "reparse.h"
+ #include "plugin.h"
+ #include "ntfs-3g_common.h"
++#include "ntfs-3g_fd.h"
+ #include "realpath.h"
+ #include "misc.h"
+ 
+@@ -619,7 +620,15 @@ int ntfs_parse_options(struct ntfs_options *popts, void (*usage)(void),
+ 				
+ 				/* Canonicalize device name (mtab, etc) */
+ 				popts->arg_device = optarg;
+-				if (!ntfs_realpath_canonicalize(optarg,
++				if (strncmp(optarg, "/dev/fd/", 8) == 0) {
++					if (!ntfs_inherited_fd_source(optarg)) {
++						ntfs_log_error("Invalid inherited descriptor source: %s\n", optarg);
++						free(popts->device);
++						popts->device = NULL;
++						return -1;
++					}
++					strcpy(popts->device, optarg);
++				} else if (!ntfs_realpath_canonicalize(optarg,
+ 						popts->device)) {
+ 					ntfs_log_perror("%s: Failed to access "
+ 					     "volume '%s'", EXEC_NAME, optarg);
+diff --git a/src/ntfs-3g_fd.h b/src/ntfs-3g_fd.h
+new file mode 100644
+index 0000000..d1830e4
+--- /dev/null
++++ b/src/ntfs-3g_fd.h
+@@ -0,0 +1,34 @@
++/* Exact inherited descriptor sources for macFUSE/FSKit mounts. */
++#ifndef NTFS_3G_FD_H
++#define NTFS_3G_FD_H
++#include <fcntl.h>
++#include <limits.h>
++#include <string.h>
++#include <sys/stat.h>
++
++static int ntfs_inherited_fd_source(const char *path)
++{
++    const char *digits;
++    unsigned int fd = 0;
++    struct stat st;
++
++    if (!path || strncmp(path, "/dev/fd/", 8) != 0)
++        return 0;
++    if (strlen(path) > PATH_MAX)
++        return 0;
++    digits = path + 8;
++    if (!*digits)
++        return 0;
++    for (; *digits; digits++) {
++        unsigned int digit;
++        if (*digits < '0' || *digits > '9')
++            return 0;
++        digit = (unsigned int)(*digits - '0');
++        if (fd > ((unsigned int)INT_MAX - digit) / 10)
++            return 0;
++        fd = fd * 10 + digit;
++    }
++    /* Must already be open at option parsing, before ntfs_open opens it. */
++    return fcntl((int)fd, F_GETFD) != -1 && fstat((int)fd, &st) == 0;
++}
++#endif

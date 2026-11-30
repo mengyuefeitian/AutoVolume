@@ -3,6 +3,14 @@ import Darwin
 
 public protocol NTFSHelperClientProtocol {
     func send(_ request: NTFSHelperRequest) -> NTFSHelperResponse
+    /// The returned descriptor belongs to the caller and must be closed.
+    func prepareLocalMount(_ request: NTFSHelperRequest) -> (NTFSHelperResponse, Int32?)
+}
+
+public extension NTFSHelperClientProtocol {
+    func prepareLocalMount(_ request: NTFSHelperRequest) -> (NTFSHelperResponse, Int32?) {
+        (NTFSHelperResponse(success: false, message: "local NTFS preparation unavailable"), nil)
+    }
 }
 
 /// Sets a receive/send timeout on `fileDescriptor` so socket I/O cannot block forever.
@@ -18,6 +26,63 @@ public struct NTFSHelperClient: NTFSHelperClientProtocol {
 
     public init(socketPath: String = NTFSHelperSocket.path) {
         self.socketPath = socketPath
+    }
+
+    /// Reads the JSON reply one byte at a time so a following SCM_RIGHTS frame
+    /// cannot be consumed by an ordinary stream read before recvmsg sees it.
+    public func prepareLocalMount(_ request: NTFSHelperRequest) -> (NTFSHelperResponse, Int32?) {
+        guard request.action == .prepareLocalMount else {
+            return (NTFSHelperResponse(success: false, message: "invalid local NTFS request"), nil)
+        }
+        let clientSocket = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard clientSocket >= 0 else {
+            return (NTFSHelperResponse(success: false, message: "failed to create socket"), nil)
+        }
+        defer { close(clientSocket) }
+        setSocketTimeouts(clientSocket, seconds: 60)
+        var one: Int32 = 1
+        setsockopt(clientSocket, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(socketPath.utf8CString)
+        guard pathBytes.count <= MemoryLayout.size(ofValue: address.sun_path) else {
+            return (NTFSHelperResponse(success: false, message: "NTFS helper socket path too long"), nil)
+        }
+        withUnsafeMutableBytes(of: &address.sun_path) { raw in
+            let target = raw.bindMemory(to: CChar.self)
+            for index in pathBytes.indices { target[index] = pathBytes[index] }
+        }
+        let connected = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(clientSocket, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard connected == 0 else {
+            return (NTFSHelperResponse(success: false, message: "could not connect to NTFSPrivilegedHelper (errno \(errno))"), nil)
+        }
+        guard let encoded = try? NTFSHelperWireFormat.encode(request),
+              encoded.withUnsafeBytes({ write(clientSocket, $0.baseAddress, $0.count) }) == encoded.count else {
+            return (NTFSHelperResponse(success: false, message: "failed to write local NTFS request"), nil)
+        }
+        var reply = Data()
+        while reply.count < 4096 {
+            var byte: UInt8 = 0
+            guard read(clientSocket, &byte, 1) == 1 else {
+                return (NTFSHelperResponse(success: false, message: "no local NTFS response"), nil)
+            }
+            reply.append(byte)
+            if byte == 0x0A { break }
+        }
+        guard reply.last == 0x0A,
+              let response = try? NTFSHelperWireFormat.decodeResponse(reply) else {
+            return (NTFSHelperResponse(success: false, message: "invalid local NTFS response"), nil)
+        }
+        guard response.success else { return (response, nil) }
+        do {
+            return (response, try NTFSDescriptorTransfer.receive(on: clientSocket))
+        } catch {
+            return (NTFSHelperResponse(success: false, message: "NTFS device handoff failed: \(error)"), nil)
+        }
     }
 
     public func send(_ request: NTFSHelperRequest) -> NTFSHelperResponse {

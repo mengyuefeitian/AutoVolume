@@ -11,6 +11,16 @@ public struct NTFSMountPlanner {
         CommandPlan(executable: "/usr/sbin/diskutil", arguments: ["unmount", mountPoint])
     }
 
+    /// Disk Arbitration can lose a FUSE-T NFS mount when the physical NTFS device
+    /// disappears. This fallback is only used after verifying that the mount is ours.
+    public func forceUnmountOwnedMountPlan(mountPoint: String) -> CommandPlan {
+        CommandPlan(executable: "/sbin/umount", arguments: ["-f", mountPoint])
+    }
+
+    public static func isOurFUSETMount(fileSystem: String, source: String) -> Bool {
+        fileSystem == "nfs" && source.hasPrefix("fuse-t:/")
+    }
+
     /// `volumeName` becomes `-o volname=`, so the mount is labeled with the disk's actual name
     /// instead of ntfs-3g/FUSE-T's fallback (the mount point's last path component) — see the
     /// doc comment on `NTFSHelperRequest.volumeName` for why that fallback isn't safe to rely on.

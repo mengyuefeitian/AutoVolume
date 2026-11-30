@@ -1,5 +1,6 @@
 import Foundation
 import AutoVolumeShared
+import Darwin
 
 enum ManualTestFailure: Error, CustomStringConvertible {
     case failed(String)
@@ -1562,7 +1563,7 @@ func testNTFSDiskClassifierIgnoresAlreadyMountedByOurDriver() throws {
 }
 
 func testNTFSVolumeRoundTripsThroughJSON() throws {
-    let volume = NTFSVolume(bsdName: "disk4s1", volumeName: "MY USB", devicePath: "/dev/disk4s1", mountPoint: "/Volumes/MY USB", mountedAt: Date(timeIntervalSince1970: 1_700_000_000))
+    let volume = NTFSVolume(bsdName: "disk4s1", volumeName: "MY USB", devicePath: "/dev/disk4s1", mountPoint: "/Volumes/MY USB", mountedAt: Date(timeIntervalSince1970: 1_700_000_000), backend: .macFUSELocal, mountSource: "/dev/disk9s1")
 
     let data = try JSONEncoder().encode(volume)
     let decoded = try JSONDecoder().decode(NTFSVolume.self, from: data)
@@ -1656,12 +1657,88 @@ func testNTFSHelperRequestValidatorRejectsMountActionWithoutDevicePath() throws 
     try expect(error != nil, "A mount action without devicePath must be rejected")
 }
 
+func testNTFSHelperRequestValidatorRejectsLocalPreparationWithoutDevicePath() throws {
+    let request = NTFSHelperRequest(action: .prepareLocalMount, mountPoint: "/Volumes/USB")
+    try expect(NTFSHelperRequestValidator.validate(request) == "devicePath is required for mount", "Local preparation must require an explicit device")
+}
+
+func testNTFSLocalDevicePolicyRejectsUnsafeTargets() throws {
+    let externalSlice = NTFSLocalDeviceFacts(
+        bsdName: "disk4s1", volumeKind: "ntfs", mediaContent: "Windows_NTFS",
+        isInternal: false, isWhole: false, isLeaf: true, isWritable: true,
+        isNetwork: false, mountPoint: "/Volumes/Clean")
+    try expect(NTFSLocalDevicePolicy.accepts(externalSlice, expectedBSDName: "disk4s1", expectedMountPoint: "/Volumes/Clean"), "External NTFS slice should pass")
+    var unsafe = externalSlice
+    unsafe.isInternal = true
+    try expect(!NTFSLocalDevicePolicy.accepts(unsafe, expectedBSDName: "disk4s1", expectedMountPoint: "/Volumes/Clean"), "Internal disk must fail")
+    unsafe = externalSlice
+    unsafe.isWhole = true
+    try expect(!NTFSLocalDevicePolicy.accepts(unsafe, expectedBSDName: "disk4s1", expectedMountPoint: "/Volumes/Clean"), "Whole disk must fail")
+    unsafe = externalSlice
+    unsafe.volumeKind = "apfs"
+    unsafe.mediaContent = "Apple_APFS"
+    try expect(!NTFSLocalDevicePolicy.accepts(unsafe, expectedBSDName: "disk4s1", expectedMountPoint: "/Volumes/Clean"), "Non-NTFS must fail")
+    unsafe = externalSlice
+    unsafe.deviceProtocol = "Disk Image"
+    try expect(!NTFSLocalDevicePolicy.accepts(unsafe, expectedBSDName: "disk4s1", expectedMountPoint: "/Volumes/Clean"), "Disk image must fail")
+    try expect(!NTFSLocalDevicePolicy.accepts(externalSlice, expectedBSDName: "disk9s1", expectedMountPoint: "/Volumes/Clean"), "Wrong BSD name must fail")
+    try expect(!NTFSLocalDevicePolicy.accepts(externalSlice, expectedBSDName: "disk4s1", expectedMountPoint: "/Volumes/Other"), "Wrong mount point must fail")
+}
+
+func testNTFSLocalMountRunnerUsesInheritedDescriptorAndFSKit() throws {
+    let arguments = NTFSLocalMountRunner.arguments(mountPoint: "/Volumes/Clean", volumeName: "Clean")
+    try expect(arguments.first == "/dev/fd/3", "NTFS driver must only receive the inherited descriptor")
+    try expect(arguments.contains("-obackend=fskit") && arguments.contains("-olocal"), "Local FSKit options are required")
+    try expect(arguments.contains("-ostreams_interface=openxattr"),
+        "Finder copies need macOS extended attributes stored as NTFS streams")
+    try expect(!arguments.contains("-oallow_other"), "Local NTFS mount must not expand access to other users")
+}
+
+func testNTFSLocalMountLookupRequiresExactMountPoint() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    try expect(NTFSLocalMountRunner.mountEntry(at: "/") != nil,
+               "The system root must appear in the cached mount table")
+    try expect(NTFSLocalMountRunner.mountEntry(at: folder.path) == nil,
+               "An ordinary folder must not inherit its parent volume's mount identity")
+}
+
+func testNTFSLocalMountRunnerReportsDriverError() throws {
+    let script = FileManager.default.temporaryDirectory.appendingPathComponent("ntfs-driver-error-\(UUID().uuidString)")
+    try "#!/bin/sh\necho 'driver probe failure' >&2\nexit 19\n".write(to: script, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+    defer { try? FileManager.default.removeItem(at: script) }
+    let descriptor = open("/dev/null", O_RDONLY)
+    try expect(descriptor >= 0, "Test descriptor must open")
+    defer { close(descriptor) }
+    let response = NTFSLocalMountRunner.mount(descriptor: descriptor, executable: script.path,
+                                              mountPoint: "/Volumes/NTFSTest", volumeName: "NTFSTest",
+                                              verifySignature: false)
+    try expect(!response.success && response.message.contains("driver probe failure"),
+               "A failed driver must report stderr, got \(response.message)")
+}
+
 func testNTFSHelperRequestValidatorAcceptsCheckFullDiskAccessWithoutMountPoint() throws {
     let request = NTFSHelperRequest.checkFullDiskAccess()
 
     let error = NTFSHelperRequestValidator.validate(request)
 
     try expect(error == nil, "checkFullDiskAccess has no mountPoint of its own and must not be rejected for lacking one, got: \(error ?? "")")
+}
+
+func testNTFSHelperLocalUnmountRequiresRecordedSource() throws {
+    let missing = NTFSHelperRequest(action: .unmountLocal, mountPoint: "/Volumes/Clean")
+    try expect(NTFSHelperRequestValidator.validate(missing) != nil,
+               "Local forced unmount must reject a missing mount source")
+    let matching = NTFSHelperRequest(action: .unmountLocal, mountPoint: "/Volumes/Clean",
+                                     mountSource: "/dev/disk9s1")
+    try expect(NTFSHelperRequestValidator.validate(matching) == nil,
+               "A recorded FSKit disk source should be accepted")
+    let wrong = NTFSHelperRequest(action: .unmountLocal, mountPoint: "/Volumes/Clean",
+                                  mountSource: "/dev/other")
+    try expect(NTFSHelperRequestValidator.validate(wrong) != nil,
+               "An unrelated source must be rejected")
 }
 
 func testNTFSHelperRequestCheckFullDiskAccessRoundTripsThroughJSON() throws {
@@ -1714,6 +1791,16 @@ func testNTFSMountPlannerUnmountUsesDiskutil() throws {
 
     try expect(plan.executable == "/usr/sbin/diskutil", "Unmount plan should use diskutil")
     try expect(plan.arguments == ["unmount", "/Volumes/USB"], "Unmount plan arguments did not match")
+}
+
+func testNTFSMountPlannerForceUnmountIsRestrictedToOurFUSEMount() throws {
+    let planner = NTFSMountPlanner(ntfs3gPath: NTFSDriverPaths.ntfs3gExecutablePath)
+    let plan = planner.forceUnmountOwnedMountPlan(mountPoint: "/Volumes/Clean")
+    try expect(plan.executable == "/sbin/umount", "Fallback should use the system unmount tool")
+    try expect(plan.arguments == ["-f", "/Volumes/Clean"], "Fallback arguments changed")
+    try expect(NTFSMountPlanner.isOurFUSETMount(fileSystem: "nfs", source: "fuse-t:/Clean"), "FUSE-T mount should be recognized")
+    try expect(!NTFSMountPlanner.isOurFUSETMount(fileSystem: "nfs", source: "nas:/video"), "Foreign NFS mount must be excluded")
+    try expect(!NTFSMountPlanner.isOurFUSETMount(fileSystem: "apfs", source: "fuse-t:/Clean"), "A different filesystem must be excluded")
 }
 
 func testNTFSMountPlannerMountUsesBundledNtfs3g() throws {
@@ -1805,6 +1892,20 @@ func testNTFSDriverInstallerDetectsFUSETMissingMarker() throws {
     let installer = NTFSDriverInstaller(fuseTMarkerPath: "/tmp/\(UUID().uuidString)/does-not-exist.sh")
 
     try expect(installer.isFUSETInstalled() == false, "Installer should report FUSE-T not installed when the marker file is missing")
+}
+
+func testNTFSDriverInstallerRequiresMacFUSE55ForLocalMount() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let plist = directory.appendingPathComponent("Info.plist")
+    let library = directory.appendingPathComponent("libfuse.2.dylib")
+    try Data().write(to: library)
+    let installer = NTFSDriverInstaller(macFUSEInfoPlistPath: plist.path, macFUSELibraryPath: library.path)
+    try PropertyListSerialization.data(fromPropertyList: ["CFBundleShortVersionString": "5.4.0"], format: .xml, options: 0).write(to: plist)
+    try expect(!installer.isMacFUSELocalAvailable(), "macFUSE 5.4 lacks the local Finder fix")
+    try PropertyListSerialization.data(fromPropertyList: ["CFBundleShortVersionString": "5.5.0"], format: .xml, options: 0).write(to: plist)
+    try expect(installer.isMacFUSELocalAvailable(), "macFUSE 5.5 should allow local mounts")
 }
 
 func testNTFSDriverInstallerHelperInstalledMatchesDaemonPlistPresence() throws {
@@ -1946,6 +2047,27 @@ func testNTFSDriverInstallerBuildsSingleAdminPrivilegedInstallPlan() throws {
         script.range(of: "launchctl bootstrap system")!.lowerBound < script.range(of: "printf '%s' '0'")!.lowerBound,
         "Install plan must bootstrap the LaunchDaemon before writing the build stamp"
     )
+}
+
+func testNTFSDriverInstallerLocalPlanOmitsFUSET() throws {
+    let plan = NTFSDriverInstaller().installPlan(
+        bundledInstallerPkgPath: "/tmp/fuse-t.pkg",
+        bundledHelperExecutablePath: "/tmp/NTFSPrivilegedHelper",
+        bundledDaemonPlistPath: "/tmp/com.autovolume.ntfshelper.plist",
+        bundledNTFS3GPath: "/tmp/legacy-ntfs-3g",
+        bundledNTFS3GDylibPath: "/tmp/legacy-libntfs.dylib",
+        bundledSharedDylibPath: "/tmp/libAutoVolumeShared.dylib",
+        bundledLocalNTFS3GPath: "/tmp/local-ntfs-3g",
+        bundledLocalNTFS3GDylibPath: "/tmp/local-libntfs.dylib",
+        requiresFuseT: false)
+    let script = plan.arguments.joined(separator: " ")
+    try expect(!script.contains("installer -pkg") && !script.contains("libfuse-t.dylib"),
+               "macFUSE local backend must not install or link FUSE-T")
+    try expect(script.contains(NTFSHelperSocket.helperInstallPath),
+               "macFUSE local backend still needs its privileged helper")
+    try expect(script.contains(NTFSDriverPaths.localNTFS3GPath) &&
+               script.contains(NTFSDriverPaths.localNTFS3GDylibPath),
+               "Local driver and library must be installed under root ownership")
 }
 
 func testNTFSDriverInstallerIncludesNewsyslogConfWhenProvided() throws {
@@ -2137,6 +2259,276 @@ func testNTFSAutoMountServiceInstallsDriverThenSendsHelperMountRequest() throws 
     try expect(helperClient.sentRequests[0] == NTFSHelperRequest(action: .mount, devicePath: "/dev/disk4s1", mountPoint: "/Volumes/USB", volumeName: "USB"), "Helper request did not match expected mount request")
     let volumes = try volumesStore.load()
     try expect(volumes.contains { $0.bsdName == "disk4s1" }, "The remounted volume should be recorded in NTFSMountedVolumesStore")
+}
+
+func testNTFSAutoMountServiceUsesLocalDescriptorWhenSelected() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: base) }
+    try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+    let marker = base.appendingPathComponent("fuse-t-installed")
+    let daemon = base.appendingPathComponent("helper.plist")
+    let stamp = base.appendingPathComponent("installed-build")
+    try Data().write(to: daemon)
+    let bundled = NTFSBundledInstallerPaths()
+    try bundled.bundleBuild.write(to: stamp, atomically: true, encoding: .utf8)
+    let settings = JSONAppSettingsStore(directory: base.appendingPathComponent("settings"))
+    try settings.save(AppSettings(autoMountNTFSReadWrite: true))
+    let volumes = NTFSMountedVolumesStore(directory: base.appendingPathComponent("volumes"))
+    let helper = RecordingLocalDescriptorClient()
+    var launched = false
+    var claimed = false
+    var released = false
+    let service = NTFSAutoMountService(
+        settingsStore: settings,
+        driverInstaller: NTFSDriverInstaller(fuseTMarkerPath: marker.path,
+            versionStampPath: stamp.path, daemonPlistPath: daemon.path),
+        helperClient: helper, mountedVolumesStore: volumes,
+        commandRunner: RecordingCommandRunner(),
+        alertStore: AlertStore(directory: base.appendingPathComponent("alerts")),
+        bundledInstallerPaths: bundled,
+        logger: AutoVolumeLogger(directory: base.appendingPathComponent("logs")),
+        useLocalFSKit: true,
+        localMountRunner: { fd, _, mountPoint, _ in
+            launched = fcntl(fd, F_GETFD) >= 0 && mountPoint == "/Volumes/Clean"
+            return NTFSHelperResponse(success: true, mountSource: "/dev/disk9s1")
+        },
+        claimLocalDisk: { name, id in claimed = name == "disk4s1" && id == 42; return claimed },
+        releaseLocalDisk: { name in released = name == "disk4s1" },
+        diskIdentity: { _ in 42 })
+    service.handleDiskEligibleForReadWrite(bsdName: "disk4s1", devicePath: "/dev/disk4s1",
+        volumeName: "Clean", mountPoint: "/Volumes/Clean",
+        filesystemPersonality: "Windows_NTFS", mountedFileSystemName: "ntfs")
+    try expect(helper.prepared?.action == .prepareLocalMount, "Local mode must request descriptor preparation")
+    try expect(helper.prepared?.expectedMediaRegistryID == 42,
+        "The privileged helper must verify the same physical disk that the Agent claimed")
+    try expect(!FileManager.default.fileExists(atPath: marker.path), "Local mode must work without FUSE-T")
+    try expect(launched, "Local driver was not launched with the inherited descriptor")
+    try expect(claimed && !released, "A live local mount must retain its physical disk claim")
+    try expect(fcntl(helper.handedOffDescriptor, F_GETFD) == -1, "Service must close the handed-off descriptor")
+    let recorded = try volumes.load()
+    try expect(recorded.first?.backend == .macFUSELocal, "Local mount must be recorded with its backend")
+    try expect(recorded.first?.mountSource == "/dev/disk9s1", "The local mount source must be recorded")
+    service.handleDiskDisappeared(bsdName: "disk9s1")
+    try expect(released, "The physical disk claim must be released after the local mount disappears")
+}
+
+func testNTFSAutoMountServiceRetriesNewLocalHelperStartup() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: base) }
+    try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+    let settings = JSONAppSettingsStore(directory: base.appendingPathComponent("settings"))
+    try settings.save(AppSettings(autoMountNTFSReadWrite: true))
+    let helper = RecordingLocalDescriptorClient()
+    helper.failFirstConnection = true
+    let volumes = NTFSMountedVolumesStore(directory: base.appendingPathComponent("volumes"))
+    let service = NTFSAutoMountService(
+        settingsStore: settings,
+        driverInstaller: NTFSDriverInstaller(fuseTMarkerPath: base.appendingPathComponent("fuse-t").path,
+            versionStampPath: base.appendingPathComponent("missing-stamp").path,
+            daemonPlistPath: base.appendingPathComponent("missing-daemon").path),
+        helperClient: helper, mountedVolumesStore: volumes,
+        commandRunner: RecordingCommandRunner(),
+        alertStore: AlertStore(directory: base.appendingPathComponent("alerts")),
+        logger: AutoVolumeLogger(directory: base.appendingPathComponent("logs")),
+        useLocalFSKit: true,
+        localMountRunner: { _, _, _, _ in NTFSHelperResponse(success: true, mountSource: "/dev/disk9s1") },
+        diskIdentity: { _ in 42 })
+    service.handleDiskEligibleForReadWrite(bsdName: "disk4s1", devicePath: "/dev/disk4s1",
+        volumeName: "Clean", mountPoint: "/Volumes/Clean",
+        filesystemPersonality: "Windows_NTFS", mountedFileSystemName: "ntfs")
+    try expect(helper.prepareAttempts == 2,
+               "A newly installed local helper should be retried after its socket starts")
+    let recorded = try volumes.load()
+    try expect(recorded.contains { $0.bsdName == "disk4s1" },
+               "Successful retry should record the local mount")
+}
+
+func testNTFSAutoMountServiceKeepsClaimWhenDriverStateIsUnknown() throws {
+    try checkUncertainLocalDriverKeepsClaim(NTFSLocalMountRunner.unconfirmedMountMessage)
+    try checkUncertainLocalDriverKeepsClaim(NTFSLocalMountRunner.timedOutDriverMessage)
+}
+
+private func checkUncertainLocalDriverKeepsClaim(_ message: String) throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: base) }
+    try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+    let daemon = base.appendingPathComponent("helper.plist")
+    let stamp = base.appendingPathComponent("installed-build")
+    try Data().write(to: daemon)
+    let bundled = NTFSBundledInstallerPaths()
+    try bundled.bundleBuild.write(to: stamp, atomically: true, encoding: .utf8)
+    let settings = JSONAppSettingsStore(directory: base.appendingPathComponent("settings"))
+    try settings.save(AppSettings(autoMountNTFSReadWrite: true))
+    let commands = RecordingCommandRunner()
+    var released = false
+    let service = NTFSAutoMountService(
+        settingsStore: settings,
+        driverInstaller: NTFSDriverInstaller(fuseTMarkerPath: base.appendingPathComponent("fuse-t").path,
+            versionStampPath: stamp.path, daemonPlistPath: daemon.path),
+        helperClient: RecordingLocalDescriptorClient(),
+        mountedVolumesStore: NTFSMountedVolumesStore(directory: base.appendingPathComponent("volumes")),
+        commandRunner: commands,
+        alertStore: AlertStore(directory: base.appendingPathComponent("alerts")),
+        bundledInstallerPaths: bundled,
+        logger: AutoVolumeLogger(directory: base.appendingPathComponent("logs")),
+        useLocalFSKit: true,
+        localMountRunner: { _, _, _, _ in
+            NTFSHelperResponse(success: false, message: message)
+        },
+        claimLocalDisk: { _, _ in true },
+        releaseLocalDisk: { _ in released = true },
+        diskIdentity: { _ in 42 })
+    service.handleDiskEligibleForReadWrite(bsdName: "disk4s1", devicePath: "/dev/disk4s1",
+        volumeName: "Clean", mountPoint: "/Volumes/Clean",
+        filesystemPersonality: "Windows_NTFS", mountedFileSystemName: "ntfs")
+    try expect(!released, "The claim must remain while the driver might still be running")
+    try expect(commands.plans.isEmpty, "The native mount must not restart beside an unconfirmed writer")
+}
+
+func testNTFSAutoMountServiceReleasesUnrecordedClaimAfterSyntheticEject() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: base) }
+    try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+    let daemon = base.appendingPathComponent("helper.plist")
+    let stamp = base.appendingPathComponent("installed-build")
+    let blockedStoreDirectory = base.appendingPathComponent("volumes")
+    let recordURL = blockedStoreDirectory.appendingPathComponent("ntfs-volumes.json")
+    try Data().write(to: daemon)
+    let bundled = NTFSBundledInstallerPaths()
+    try bundled.bundleBuild.write(to: stamp, atomically: true, encoding: .utf8)
+    let settings = JSONAppSettingsStore(directory: base.appendingPathComponent("settings"))
+    try settings.save(AppSettings(autoMountNTFSReadWrite: true))
+    var source: String? = "/dev/disk9s1"
+    var released = false
+    let service = NTFSAutoMountService(
+        settingsStore: settings,
+        driverInstaller: NTFSDriverInstaller(fuseTMarkerPath: base.appendingPathComponent("fuse-t").path,
+            versionStampPath: stamp.path, daemonPlistPath: daemon.path),
+        helperClient: RecordingLocalDescriptorClient(),
+        mountedVolumesStore: NTFSMountedVolumesStore(directory: blockedStoreDirectory),
+        commandRunner: RecordingCommandRunner(),
+        alertStore: AlertStore(directory: base.appendingPathComponent("alerts")),
+        bundledInstallerPaths: bundled,
+        logger: AutoVolumeLogger(directory: base.appendingPathComponent("logs")),
+        useLocalFSKit: true,
+        localMountRunner: { _, _, _, _ in
+            // First save (intent) succeeded. Make only the final update fail.
+            try? FileManager.default.removeItem(at: recordURL)
+            try? FileManager.default.createDirectory(at: recordURL, withIntermediateDirectories: true)
+            return NTFSHelperResponse(success: true, mountSource: "/dev/disk9s1")
+        },
+        claimLocalDisk: { _, _ in true },
+        releaseLocalDisk: { _ in released = true },
+        localMountSource: { _ in source },
+        diskIdentity: { _ in 42 })
+    service.handleDiskEligibleForReadWrite(bsdName: "disk4s1", devicePath: "/dev/disk4s1",
+        volumeName: "Clean", mountPoint: "/Volumes/Clean",
+        filesystemPersonality: "Windows_NTFS", mountedFileSystemName: "ntfs")
+    try expect(!released, "Failed record save must not release a live writer's claim")
+    service.reconcileInactiveLocalMounts()
+    try expect(!released, "Claim must remain while the unrecorded local mount is present")
+    source = nil
+    service.reconcileInactiveLocalMounts()
+    try expect(released, "Synthetic eject must release a claim even when record save failed")
+}
+
+func testNTFSAutoMountServiceRequiresRecoveryIntentBeforeDriverStarts() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: base) }
+    try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+    let daemon = base.appendingPathComponent("helper.plist")
+    let stamp = base.appendingPathComponent("installed-build")
+    let blockedStore = base.appendingPathComponent("blocked-store")
+    try Data().write(to: daemon)
+    try Data().write(to: blockedStore)
+    let bundled = NTFSBundledInstallerPaths()
+    try bundled.bundleBuild.write(to: stamp, atomically: true, encoding: .utf8)
+    let settings = JSONAppSettingsStore(directory: base.appendingPathComponent("settings"))
+    try settings.save(AppSettings(autoMountNTFSReadWrite: true))
+    var launched = false
+    var released = false
+    let service = NTFSAutoMountService(settingsStore: settings,
+        driverInstaller: NTFSDriverInstaller(fuseTMarkerPath: base.appendingPathComponent("fuse-t").path,
+            versionStampPath: stamp.path, daemonPlistPath: daemon.path),
+        helperClient: RecordingLocalDescriptorClient(),
+        mountedVolumesStore: NTFSMountedVolumesStore(directory: blockedStore),
+        alertStore: AlertStore(directory: base.appendingPathComponent("alerts")),
+        bundledInstallerPaths: bundled,
+        logger: AutoVolumeLogger(directory: base.appendingPathComponent("logs")),
+        useLocalFSKit: true,
+        localMountRunner: { _, _, _, _ in launched = true; return NTFSHelperResponse(success: true) },
+        claimLocalDisk: { _, _ in true },
+        releaseLocalDisk: { _ in released = true },
+        diskIdentity: { _ in 42 })
+    service.handleDiskEligibleForReadWrite(bsdName: "disk4s1", devicePath: "/dev/disk4s1",
+        volumeName: "Clean", mountPoint: "/Volumes/Clean",
+        filesystemPersonality: "Windows_NTFS", mountedFileSystemName: "ntfs")
+    try expect(!launched && released, "Missing recovery record must abort before writer starts")
+}
+
+func testNTFSAutoMountServiceContainsUnclaimedRestoredWriter() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: base) }
+    let volumes = NTFSMountedVolumesStore(directory: base.appendingPathComponent("volumes"))
+    try volumes.add(NTFSVolume(bsdName: "disk4s1", volumeName: "Clean",
+        devicePath: "/dev/disk4s1", mountPoint: "/Volumes/Clean", mountedAt: Date(),
+        backend: .macFUSELocal, mountSource: "/dev/disk9s1"))
+    let helper = RecordingHelperClient()
+    var attempts = 0
+    var source: String? = "/dev/disk9s1"
+    let service = NTFSAutoMountService(helperClient: helper, mountedVolumesStore: volumes,
+        logger: AutoVolumeLogger(directory: base.appendingPathComponent("logs")),
+        claimLocalDisk: { _, _ in attempts += 1; return false },
+        localMountSource: { _ in source })
+    // The fake helper reports success, but the source is still mounted. Keep
+    // its record so the next cycle will retry containment.
+    service.restoreClaimsForActiveLocalMounts()
+    try expect(attempts == 3, "Claim restoration must retry transient failures")
+    try expect(helper.sentRequests.first?.action == .unmountLocal &&
+               helper.sentRequests.first?.mountSource == "/dev/disk9s1",
+               "Unclaimed writer must be unmounted using its recorded identity")
+    let retained = try volumes.load()
+    try expect(retained.count == 1, "Failed containment must remain retryable")
+    source = nil
+    service.reconcileInactiveLocalMounts()
+    let cleared = try volumes.load()
+    try expect(cleared.isEmpty, "Gone synthetic mount should clear its record")
+}
+
+func testNTFSAutoMountServiceContainsSourceMissingIntent() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: base) }
+    let volumes = NTFSMountedVolumesStore(directory: base.appendingPathComponent("volumes"))
+    try volumes.add(NTFSVolume(bsdName: "disk4s1", volumeName: "Clean",
+        devicePath: "/dev/disk4s1", mountPoint: "/Volumes/Clean", mountedAt: Date(),
+        backend: .macFUSELocal, mediaRegistryID: 42))
+    let helper = RecordingHelperClient()
+    let service = NTFSAutoMountService(helperClient: helper, mountedVolumesStore: volumes,
+        logger: AutoVolumeLogger(directory: base.appendingPathComponent("logs")),
+        claimLocalDisk: { _, _ in false },
+        localMountSource: { _ in "/dev/disk9s1" },
+        diskIdentity: { _ in 42 })
+    service.restoreClaimsForActiveLocalMounts()
+    try expect(helper.sentRequests.first?.mountSource == "/dev/disk9s1",
+        "A source-less intent must contain its observed owned mount when claim recovery fails")
+}
+
+func testNTFSAutoMountServiceRejectsReusedBSDName() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: base) }
+    let volumes = NTFSMountedVolumesStore(directory: base.appendingPathComponent("volumes"))
+    try volumes.add(NTFSVolume(bsdName: "disk4s1", volumeName: "Old",
+        devicePath: "/dev/disk4s1", mountPoint: "/Volumes/Old", mountedAt: Date(),
+        backend: .macFUSELocal, mediaRegistryID: 42))
+    var attemptedClaim = false
+    let service = NTFSAutoMountService(mountedVolumesStore: volumes,
+        logger: AutoVolumeLogger(directory: base.appendingPathComponent("logs")),
+        claimLocalDisk: { _, _ in attemptedClaim = true; return true },
+        diskIdentity: { _ in 99 })
+    service.restoreClaimsForActiveLocalMounts()
+    let remaining = try volumes.load()
+    try expect(!attemptedClaim && remaining.isEmpty,
+        "A recovery intent must not claim a different disk that reused its BSD name")
 }
 
 /// When the helper's response says it had to recover from a Windows hibernation state, this
@@ -2405,6 +2797,26 @@ final class RecordingHelperClient: NTFSHelperClientProtocol {
     }
 }
 
+final class RecordingLocalDescriptorClient: NTFSHelperClientProtocol {
+    var prepared: NTFSHelperRequest?
+    var handedOffDescriptor: Int32 = -1
+    var failFirstConnection = false
+    var prepareAttempts = 0
+    func send(_ request: NTFSHelperRequest) -> NTFSHelperResponse {
+        NTFSHelperResponse(success: false, message: "unexpected helper request")
+    }
+    func prepareLocalMount(_ request: NTFSHelperRequest) -> (NTFSHelperResponse, Int32?) {
+        prepareAttempts += 1
+        if failFirstConnection && prepareAttempts == 1 {
+            return (NTFSHelperResponse(success: false,
+                message: "could not connect to NTFSPrivilegedHelper (errno 61)"), nil)
+        }
+        prepared = request
+        handedOffDescriptor = open("/dev/null", O_RDONLY)
+        return (NTFSHelperResponse(success: handedOffDescriptor >= 0), handedOffDescriptor)
+    }
+}
+
 final class SequenceCommandRunner: CommandRunner {
     var plans: [CommandPlan] = []
     private var results: [CommandResult]
@@ -2656,7 +3068,98 @@ func testForeignMountAtTheNFSMountPointIsNotForceUnmounted() throws {
     try expect(!runner.plans.contains { $0.executable == "/sbin/umount" }, "Only this volume's own dead mount is cleared up front")
 }
 
+func descriptorTransferSocketPair() throws -> [Int32] {
+    var sockets = [Int32](repeating: -1, count: 2)
+    try expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0, "socketpair failed")
+    var timeout = timeval(tv_sec: 1, tv_usec: 0)
+    for socket in sockets {
+        try expect(setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0, "receive timeout setup failed")
+        try expect(setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0, "send timeout setup failed")
+    }
+    return sockets
+}
+
+func testNTFSDescriptorTransferRoundTripsOneByteAndOwnedFD() throws {
+    let sockets = try descriptorTransferSocketPair()
+    defer { sockets.forEach { _ = close($0) } }
+    var pipeFDs = [Int32](repeating: -1, count: 2)
+    try expect(pipe(&pipeFDs) == 0, "pipe failed")
+    defer { _ = close(pipeFDs[1]) }
+
+    try NTFSDescriptorTransfer.send(fd: pipeFDs[0], on: sockets[0])
+    _ = close(pipeFDs[0])
+    let received = try NTFSDescriptorTransfer.receive(on: sockets[1])
+    defer { _ = close(received) }
+    var byte: UInt8 = 0x41
+    try expect(write(pipeFDs[1], &byte, 1) == 1, "pipe write failed")
+    byte = 0
+    try expect(read(received, &byte, 1) == 1 && byte == 0x41, "transferred descriptor does not own the pipe")
+    var extra: UInt8 = 0
+    try expect(recv(sockets[1], &extra, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN, "transfer wrote more than one framing byte")
+}
+
+func testNTFSDescriptorTransferRejectsFrameWithoutFD() throws {
+    let sockets = try descriptorTransferSocketPair()
+    defer { sockets.forEach { _ = close($0) } }
+    var frame: UInt8 = 0xFD
+    try expect(write(sockets[0], &frame, 1) == 1, "frame write failed")
+    do {
+        _ = try NTFSDescriptorTransfer.receive(on: sockets[1])
+        throw ManualTestFailure.failed("frame without descriptor was accepted")
+    } catch is NTFSDescriptorTransfer.Error {
+        // Expected protocol failure.
+    }
+}
+
+func testNTFSDescriptorTransferClosesBothFDsOnMultipleFDFrame() throws {
+    let sockets = try descriptorTransferSocketPair()
+    defer { sockets.forEach { _ = close($0) } }
+    var first = [Int32](repeating: -1, count: 2)
+    var second = [Int32](repeating: -1, count: 2)
+    try expect(pipe(&first) == 0 && pipe(&second) == 0, "pipe setup failed")
+    defer { _ = close(first[0]); _ = close(second[0]) }
+
+    var frame: UInt8 = 0xFD
+    var control = [UInt32](repeating: 0, count: 5)
+    let written = control.withUnsafeMutableBytes { bytes -> Int in
+        let header = bytes.baseAddress!.assumingMemoryBound(to: cmsghdr.self)
+        header.pointee.cmsg_len = socklen_t(MemoryLayout<cmsghdr>.size + 2 * MemoryLayout<Int32>.size)
+        header.pointee.cmsg_level = SOL_SOCKET
+        header.pointee.cmsg_type = SCM_RIGHTS
+        bytes.baseAddress!.advanced(by: MemoryLayout<cmsghdr>.size).storeBytes(of: first[1], as: Int32.self)
+        bytes.baseAddress!.advanced(by: MemoryLayout<cmsghdr>.size + MemoryLayout<Int32>.size).storeBytes(of: second[1], as: Int32.self)
+        return withUnsafeMutablePointer(to: &frame) { framePointer in
+            var vector = iovec(iov_base: framePointer, iov_len: 1)
+            return withUnsafeMutablePointer(to: &vector) { vectorPointer in
+                var message = msghdr()
+                message.msg_iov = vectorPointer
+                message.msg_iovlen = 1
+                message.msg_control = bytes.baseAddress
+                message.msg_controllen = socklen_t(bytes.count)
+                return sendmsg(sockets[0], &message, 0)
+            }
+        }
+    }
+    _ = close(first[1])
+    _ = close(second[1])
+    try expect(written == 1, "multi-descriptor frame send failed")
+    do {
+        _ = try NTFSDescriptorTransfer.receive(on: sockets[1])
+        throw ManualTestFailure.failed("multiple descriptors were accepted")
+    } catch is NTFSDescriptorTransfer.Error {
+        // Expected protocol failure.
+    }
+    _ = fcntl(first[0], F_SETFL, O_NONBLOCK)
+    _ = fcntl(second[0], F_SETFL, O_NONBLOCK)
+    var byte: UInt8 = 0
+    try expect(read(first[0], &byte, 1) == 0 && read(second[0], &byte, 1) == 0,
+               "rejected descriptors remained open")
+}
+
 let tests: [(String, () throws -> Void)] = [
+    ("NTFSDescriptorTransfer round trips one frame and owned fd", testNTFSDescriptorTransferRoundTripsOneByteAndOwnedFD),
+    ("NTFSDescriptorTransfer rejects frame without fd", testNTFSDescriptorTransferRejectsFrameWithoutFD),
+    ("NTFSDescriptorTransfer closes multiple rejected fds", testNTFSDescriptorTransferClosesBothFDsOnMultipleFDFrame),
     ("Interactive and quiet NFS plans are identical", testInteractiveAndQuietNFSMountPlansAreIdentical),
     ("Hard NFS grace starts fresh after stale verdict", testHardNFSGraceStartsFreshAfterBeingDeclaredStale),
     ("Stale own NFS mount is force-unmounted first", testStaleOwnNFSMountIsForceUnmountedBeforeAnythingTouchesThePath),
@@ -2750,13 +3253,20 @@ let tests: [(String, () throws -> Void)] = [
     ("NTFSHelperRequestValidator rejects outside /Volumes", testNTFSHelperRequestValidatorRejectsMountPointOutsideVolumes),
     ("NTFSHelperRequestValidator accepts /Volumes path", testNTFSHelperRequestValidatorAcceptsMountPointUnderVolumes),
     ("NTFSHelperRequestValidator rejects mount without devicePath", testNTFSHelperRequestValidatorRejectsMountActionWithoutDevicePath),
+    ("NTFSHelperRequestValidator rejects local preparation without devicePath", testNTFSHelperRequestValidatorRejectsLocalPreparationWithoutDevicePath),
+    ("NTFSLocalDevicePolicy rejects unsafe targets", testNTFSLocalDevicePolicyRejectsUnsafeTargets),
+    ("NTFSLocalMountRunner uses inherited descriptor and FSKit", testNTFSLocalMountRunnerUsesInheritedDescriptorAndFSKit),
+    ("NTFSLocalMount lookup requires exact mount point", testNTFSLocalMountLookupRequiresExactMountPoint),
+    ("NTFSLocalMountRunner reports driver error", testNTFSLocalMountRunnerReportsDriverError),
     ("NTFSHelperRequestValidator accepts checkFullDiskAccess without mountPoint", testNTFSHelperRequestValidatorAcceptsCheckFullDiskAccessWithoutMountPoint),
+    ("NTFSHelper local unmount requires recorded source", testNTFSHelperLocalUnmountRequiresRecordedSource),
     ("NTFSHelperRequest checkFullDiskAccess wire round trip", testNTFSHelperRequestCheckFullDiskAccessRoundTripsThroughJSON),
     ("FullDiskAccessChecker reports granted", testFullDiskAccessCheckerReportsGrantedWhenHelperSucceeds),
     ("FullDiskAccessChecker reports denied with helper message", testFullDiskAccessCheckerReportsDeniedWithHelperMessage),
     ("FullDiskAccessChecker reports not installed when helper unreachable", testFullDiskAccessCheckerReportsNotInstalledWhenHelperUnreachable),
     ("NTFSDriverPaths constants", testNTFSDriverPathsAreUnderPrivilegedHelperTools),
     ("NTFSMountPlanner unmount uses diskutil", testNTFSMountPlannerUnmountUsesDiskutil),
+    ("NTFSMountPlanner restricts force unmount to own FUSE mount", testNTFSMountPlannerForceUnmountIsRestrictedToOurFUSEMount),
     ("NTFSMountPlanner mount uses bundled ntfs-3g", testNTFSMountPlannerMountUsesBundledNtfs3g),
     ("NTFSMountPlanner mount sets volname from volumeName", testNTFSMountPlannerMountSetsVolnameFromVolumeName),
     ("NTFSMountPlanner mount sanitizes commas in volume name", testNTFSMountPlannerMountSanitizesCommasInVolumeName),
@@ -2767,12 +3277,14 @@ let tests: [(String, () throws -> Void)] = [
     ("NTFSMountFailureClassifier does not treat device-open failure as hibernated", testNTFSMountFailureClassifierDoesNotTreatDeviceOpenFailureAsHibernated),
     ("NTFSDriverInstaller detects FUSE-T installed marker", testNTFSDriverInstallerDetectsFUSETInstalledMarker),
     ("NTFSDriverInstaller detects FUSE-T missing marker", testNTFSDriverInstallerDetectsFUSETMissingMarker),
+    ("NTFSDriverInstaller requires macFUSE 5.5 for local mount", testNTFSDriverInstallerRequiresMacFUSE55ForLocalMount),
     ("NTFSDriverInstaller helper-installed matches daemon plist presence", testNTFSDriverInstallerHelperInstalledMatchesDaemonPlistPresence),
     ("NTFSDriverInstaller treats mismatched build stamp as not installed", testNTFSDriverInstallerTreatsMismatchedBuildStampAsNotInstalled),
     ("NTFSDriverInstaller install plan writes build stamp", testNTFSDriverInstallerInstallPlanWritesBuildStamp),
     ("NTFSBundledInstallerPaths resolves bundleBuild from app bundle", testNTFSBundledInstallerPathsResolvesBundleBuildFromAppBundle),
     ("NTFSBundledInstallerPaths falls back to 0 when app bundle has no version", testNTFSBundledInstallerPathsFallsBackToZeroWhenAppBundleHasNoVersion),
     ("NTFSDriverInstaller builds single admin-privileged install plan", testNTFSDriverInstallerBuildsSingleAdminPrivilegedInstallPlan),
+    ("NTFSDriverInstaller local plan omits FUSE-T", testNTFSDriverInstallerLocalPlanOmitsFUSET),
     ("NTFSDriverInstaller includes newsyslog.d conf when provided", testNTFSDriverInstallerIncludesNewsyslogConfWhenProvided),
     ("NTFSDriverInstaller omits newsyslog.d conf when not provided", testNTFSDriverInstallerOmitsNewsyslogConfWhenNotProvided),
     ("NTFSHelperClient returns failure when socket missing", testNTFSHelperClientReturnsFailureWhenSocketMissing),
@@ -2784,6 +3296,14 @@ let tests: [(String, () throws -> Void)] = [
     ("NTFSAutoMountService onboarding alert when disabled", testNTFSAutoMountServiceRecordsOnboardingAlertWhenSettingDisabled),
     ("NTFSAutoMountService skips already-owned mounts", testNTFSAutoMountServiceSkipsWhenAlreadyOwnedByOurDriver),
     ("NTFSAutoMountService installs driver then sends helper mount request", testNTFSAutoMountServiceInstallsDriverThenSendsHelperMountRequest),
+    ("NTFSAutoMountService uses local descriptor when selected", testNTFSAutoMountServiceUsesLocalDescriptorWhenSelected),
+    ("NTFSAutoMountService retries new local helper startup", testNTFSAutoMountServiceRetriesNewLocalHelperStartup),
+    ("NTFSAutoMountService keeps claim when driver state is unknown", testNTFSAutoMountServiceKeepsClaimWhenDriverStateIsUnknown),
+    ("NTFSAutoMountService releases unrecorded claim after eject", testNTFSAutoMountServiceReleasesUnrecordedClaimAfterSyntheticEject),
+    ("NTFSAutoMountService requires recovery intent", testNTFSAutoMountServiceRequiresRecoveryIntentBeforeDriverStarts),
+    ("NTFSAutoMountService contains unclaimed restored writer", testNTFSAutoMountServiceContainsUnclaimedRestoredWriter),
+    ("NTFSAutoMountService contains source-missing intent", testNTFSAutoMountServiceContainsSourceMissingIntent),
+    ("NTFSAutoMountService rejects reused BSD name", testNTFSAutoMountServiceRejectsReusedBSDName),
     ("NTFSAutoMountService records informational alert when recovered from hibernation", testNTFSAutoMountServiceRecordsInformationalAlertWhenRecoveredFromHibernation),
     ("NTFSAutoMountService does not record volume when helper mount fails", testNTFSAutoMountServiceDoesNotRecordVolumeWhenHelperMountFails),
     ("NTFSAutoMountService does not retry failed volume until disk disappears", testNTFSAutoMountServiceDoesNotRetryFailedVolumeUntilDiskDisappears),

@@ -93,7 +93,9 @@ SMB negotiates SMB2–SMB3 (insecure SMB1 is never used) with optional SMB3 mult
 <details>
 <summary><b>Why does NTFS read/write ask for my Mac password?</b></summary>
 
-Writing to NTFS needs a small driver (based on open-source ntfs-3g and FUSE-T, with no kernel extension and no Recovery Mode). Installing it needs administrator permission, so you're asked once at first use and once after each NetDiskMount update.
+Writing to NTFS needs a helper driver. macOS may ask for an administrator password on first use and after app updates. Without macFUSE, the existing FUSE-T mount remains available.
+
+To show each NTFS disk directly under Finder's Locations, install **macFUSE 5.5 or newer** from its [official releases](https://github.com/macfuse/macfuse/releases). Under System Settings → General → Login Items & Extensions → File System Extensions, enable **macFUSE** and **macFUSE (local)**. On macOS 15.4 or newer, reconnect the drive to use the local FSKit mount. If the extension is unavailable, the app restores the system's read-only mount and reports the failure.
 
 </details>
 
@@ -167,6 +169,7 @@ See [Releases](https://github.com/mengyuefeitian/AutoVolume/releases) for what c
 
 - [Sparkle](https://sparkle-project.org): software update framework (MIT)
 - [ntfs-3g](https://github.com/macos-fuse-t/ntfs-3g): NTFS read/write driver (GPLv2)
+- [macFUSE](https://github.com/macfuse/macfuse): separately installed component for local NTFS mounts
 - [FUSE-T](https://www.fuse-t.org): kext-less FUSE implementation (free for non-commercial use)
 
 ## 📄 License

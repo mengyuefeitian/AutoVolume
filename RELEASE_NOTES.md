@@ -1,3 +1,41 @@
+# NetDiskMount 1.0.24 Test Build
+
+- Fix Finder copies to local NTFS volumes: NTFS-3G's macOS default disables extended attributes, while Finder requires them during a copy. Store macOS attributes in NTFS named streams on the local FSKit mount.
+- 1.0.23 was an internal test build and was not published.
+
+---
+
+# NetDiskMount 1.0.23 Internal Test Build
+
+- Keep the physical NTFS disk reserved after a driver timeout, even when the parent process has exited; an uncertain driver outcome can still leave a writer alive.
+- Track local mounts whose record could not be saved, so Finder Eject releases their disk claim. Preserve the running Agent across app restarts while a claim is held.
+- On Agent restart, retry restoring each recorded disk claim. If it cannot be restored, request an identity-checked local unmount and retry containment while the mount remains visible.
+- Bind the recovery record to the physical disk's IOMedia identity so a different disk cannot inherit a stale claim after the system reuses its BSD name.
+- 1.0.22 was an internal test build and was not published.
+
+---
+
+# NetDiskMount 1.0.22 Internal Test Build
+
+- NTFS disks can mount directly in Finder's **Locations** as separate local volumes with macFUSE 5.5+ and its local File System Extension enabled. The `fuse-t` network location is no longer part of this path.
+- The root helper opens only the validated external NTFS partition and transfers its block-device descriptor to the signed user-session driver. The driver duplicates that descriptor instead of reopening `/dev/fd/3`; this also fixes unaligned NTFS metadata reads seen with the raw character device.
+- Capture driver errors and retry the helper briefly after an update. A confirmed mount failure restores the system read-only mount; an uncertain driver state keeps the partition reserved to prevent concurrent writers. FUSE-T remains the fallback when macFUSE is unavailable.
+- Hold the physical disk claim for the whole local mount, retain it when the driver's shutdown cannot be confirmed, and match the recorded FSKit mount source before forced cleanup. The Agent remains active while a local NTFS mount is active, even if the menu-bar app exits. Root permission changes to the mount folder now use its checked directory handle.
+- Verified on a 32 GB NTFS USB disk: write, read-back checksum, rename, delete, Finder eject, and automatic remount after mounting the physical partition again. `diskutil unmount` does not unmount macFUSE's synthetic FSKit volume on the tested macOS version; Finder Eject and `/sbin/umount` do.
+- 1.0.15–1.0.21 were internal test builds and were not published.
+
+---
+
+# NetDiskMount 1.0.17 Internal Test Build
+
+- On macOS 15.4 or newer, macFUSE 5.5+ with its local File System Extension enabled can mount NTFS drives as local Finder volumes instead of grouping them under the `fuse-t` network location. macFUSE is installed separately from its official release; it is not bundled with NetDiskMount.
+- The privileged helper validates an external NTFS partition and passes only an already-open device descriptor to a signed, user-session NTFS driver. A failed local mount restores macOS's read-only mount and reports an error.
+- FUSE-T remains the fallback when macFUSE 5.5 is absent. The helper now force-clears only its own stale FUSE-T mount after a normal unmount fails, preventing repeated `Clean 1`, `Clean 2` style duplicates on reinsertion.
+- Reconnect an NTFS drive after installing this build. Confirm read/write and its Finder Locations entry before copying important files.
+- 1.0.15 and 1.0.16 were internal builds and were not distributed.
+
+---
+
 # NetDiskMount 1.0.14 Release Notes
 
 NTFS read-write mounting now finds the FUSE-T library installed with the bundled driver.

@@ -60,11 +60,18 @@ var lastKnownManagedMountPoints: Set<String> = []
 
 let agentExecutableURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
 let appResourcesPath = agentExecutableURL.deletingLastPathComponent().path // .../AutoVolume.app/Contents/Resources
+let ntfsLocalClaims = NTFSLocalClaimCoordinator()
 // Shares the Agent's own `alertStore` instance (declared above) rather than default-constructing
 // a second one: both point at the same alerts.json, and now that NTFS handling runs on its own
 // queue (see `ntfsDiskQueue` below) concurrently with the main-thread check cycle, two separate
 // instances — each locking only itself — would not actually serialize access to that shared file.
-let ntfsAutoMountService = NTFSAutoMountService(alertStore: alertStore, bundledInstallerPaths: NTFSBundledInstallerPaths(bundle: Bundle(path: appResourcesPath) ?? Bundle.main))
+let ntfsAutoMountService = NTFSAutoMountService(
+    alertStore: alertStore,
+    bundledInstallerPaths: NTFSBundledInstallerPaths(bundle: Bundle(path: appResourcesPath) ?? Bundle.main),
+    useLocalFSKit: NTFSDriverInstaller().isMacFUSELocalAvailable(),
+    claimLocalDisk: { ntfsLocalClaims.claim($0, expectedMediaRegistryID: $1) },
+    releaseLocalDisk: { ntfsLocalClaims.release($0) }
+)
 
 func logEnvironmentLine() {
     let appBundlePath = URL(fileURLWithPath: appResourcesPath).deletingLastPathComponent().deletingLastPathComponent().path
@@ -154,6 +161,9 @@ func startNTFSDiskWatcher() {
             AutoVolumeLogger.ntfs.info("NTFS disk disappeared bsd=\(bsdName)")
             ntfsAutoMountService.handleDiskDisappeared(bsdName: bsdName)
         }
+        ntfsDiskQueue.asyncAfter(deadline: .now() + 1) {
+            ntfsAutoMountService.reconcileInactiveLocalMounts()
+        }
     }
     DARegisterDiskAppearedCallback(session, nil, appearedCallback, nil)
     let watchedKeys = [kDADiskDescriptionVolumePathKey] as CFArray
@@ -161,6 +171,7 @@ func startNTFSDiskWatcher() {
     DARegisterDiskDisappearedCallback(session, nil, disappearedCallback, nil)
 }
 
+ntfsAutoMountService.restoreClaimsForActiveLocalMounts()
 startNTFSDiskWatcher()
 
 let networkPathWatcher = NetworkPathWatcher()
@@ -291,6 +302,10 @@ func performCheckCycle(bypassSchedule: Bool) {
 func runCheckCycle(bypassSchedule: Bool, reason: String?) {
     guard appSessionIsActive() else {
         if !bypassSchedule {
+            if ntfsLocalClaims.hasActiveClaims || ntfsAutoMountService.hasActiveLocalMounts() {
+                AutoVolumeLogger.ntfs.info("Keeping Agent alive while local NTFS volume is mounted")
+                return
+            }
             AutoVolumeLogger.shared.info("Agent session is inactive; cleaning up")
             cleanupOrphanedLaunchAgent()
             exit(0)
@@ -320,6 +335,10 @@ func runCheckCycle(bypassSchedule: Bool, reason: String?) {
 }
 
 func runOnce() {
+    ntfsDiskQueue.async {
+        ntfsAutoMountService.reconcileInactiveLocalMounts()
+        ntfsAutoMountService.restoreClaimsForActiveLocalMounts()
+    }
     runCheckCycle(bypassSchedule: false, reason: nil)
 }
 
