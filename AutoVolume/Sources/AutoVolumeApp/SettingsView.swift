@@ -9,6 +9,14 @@ struct SettingsView: View {
     @State private var logLevel: LogLevel
     @State private var openFinderAfterMount: Bool
     @State private var autoMountNTFSReadWrite: Bool
+    @State private var macFUSEReady = NTFSDriverInstaller().isMacFUSELocalAvailable()
+    @State private var preparingMacFUSE = false
+    @State private var macFUSEError: String?
+
+    private var supportsLocalFSKit: Bool {
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        return version.majorVersion > 15 || (version.majorVersion == 15 && version.minorVersion >= 4)
+    }
 
     init(viewModel: AppViewModel, updateService: UpdateService) {
         self.viewModel = viewModel
@@ -95,6 +103,31 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
+            if supportsLocalFSKit { Section(L10n.t(.settingsMacFUSETitle)) {
+                Label(macFUSEReady ? L10n.t(.settingsMacFUSEInstalled) : L10n.t(.settingsMacFUSEMissing),
+                      systemImage: macFUSEReady ? "checkmark.circle.fill" : "externaldrive.badge.exclamationmark")
+                    .foregroundStyle(macFUSEReady ? Color.green : Color.orange)
+                if !macFUSEReady {
+                    Button {
+                        preparingMacFUSE = true
+                        macFUSEError = nil
+                        Task {
+                            do { try await MacFUSEInstallation.start() }
+                            catch { macFUSEError = error.localizedDescription }
+                            preparingMacFUSE = false
+                            macFUSEReady = NTFSDriverInstaller().isMacFUSELocalAvailable()
+                        }
+                    } label: {
+                        if preparingMacFUSE { ProgressView() }
+                        else { Text(L10n.t(.settingsMacFUSEInstall)) }
+                    }
+                    .disabled(preparingMacFUSE)
+                    if preparingMacFUSE { Text(L10n.t(.settingsMacFUSEWorking)).font(.caption) }
+                }
+                if let macFUSEError { Text(macFUSEError).font(.caption).foregroundStyle(.red) }
+                Text(L10n.t(.settingsMacFUSEHelp)).font(.caption).foregroundStyle(.secondary)
+            } }
+
             Section(L10n.t(.settingsSectionPermissions)) {
                 PermissionStatusRow(
                     title: L10n.t(.settingsFullDiskAccessTitle),
@@ -110,6 +143,9 @@ struct SettingsView: View {
         .scrollContentBackground(.hidden)
         .task {
             await viewModel.refreshFullDiskAccessStatusAsync()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            macFUSEReady = NTFSDriverInstaller().isMacFUSELocalAvailable()
         }
     }
 }

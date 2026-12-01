@@ -1836,20 +1836,12 @@ func testNTFSMountPlannerMountSanitizesCommasInVolumeName() throws {
     try expect(!plan.arguments.contains { $0.contains(",") }, "No argument should contain an unsanitized comma, got \(plan.arguments)")
 }
 
-func testNTFSMountPlannerMountAppendsRemoveHiberfileWhenRequested() throws {
-    let planner = NTFSMountPlanner(ntfs3gPath: NTFSDriverPaths.ntfs3gExecutablePath)
-
-    let plan = planner.mountReadWritePlan(devicePath: "/dev/disk4s1", mountPoint: "/Volumes/USB", volumeName: nil, removeHiberfile: true)
-
-    try expect(plan.arguments.contains("-oremove_hiberfile"), "Retry mount should pass -o remove_hiberfile, got \(plan.arguments)")
-}
-
-func testNTFSMountPlannerMountOmitsRemoveHiberfileByDefault() throws {
+func testNTFSMountPlannerNeverDeletesHibernationFile() throws {
     let planner = NTFSMountPlanner(ntfs3gPath: NTFSDriverPaths.ntfs3gExecutablePath)
 
     let plan = planner.mountReadWritePlan(devicePath: "/dev/disk4s1", mountPoint: "/Volumes/USB", volumeName: nil)
 
-    try expect(!plan.arguments.contains("-oremove_hiberfile"), "First mount attempt must not pre-emptively discard the hibernation file, got \(plan.arguments)")
+    try expect(!plan.arguments.contains("-oremove_hiberfile"), "Read-write mount must never discard the Windows hibernation session, got \(plan.arguments)")
 }
 
 /// Exit code 14 is ntfs-3g's documented `NTFS_VOLUME_HIBERNATED` (ntfs-3g.probe(8)) — but only
@@ -1868,9 +1860,8 @@ func testNTFSMountFailureClassifierTreatsOtherExitCodesAsOther() throws {
 /// Reproduces a real, field-observed false positive: ntfs-3g maps a plain device-`open(2)`
 /// failure (e.g. `EPERM`) to the same exit code 14 as genuine hibernation, but with stderr
 /// starting "Error opening '/dev/diskN': ..." — it never got far enough to read the volume's
-/// hibernation flag at all. Classifying this as `.hibernated` would make `-o remove_hiberfile`
-/// get tried for a problem it cannot fix, and would tell the user a hibernation-recovery notice
-/// that isn't true.
+/// hibernation flag at all. It must be reported as a device access failure,
+/// not as a hibernated volume.
 func testNTFSMountFailureClassifierDoesNotTreatDeviceOpenFailureAsHibernated() throws {
     let stderr = "Error opening '/dev/disk4s3': Operation not permitted\nFailed to mount '/dev/disk4s3': Operation not permitted\nThe NTFS partition is in an unsafe state."
     try expect(NTFSMountFailureClassifier.classify(exitCode: 14, stderr: stderr) == .other, "Exit code 14 caused by a device-open failure must not classify as hibernated")
@@ -1906,6 +1897,41 @@ func testNTFSDriverInstallerRequiresMacFUSE55ForLocalMount() throws {
     try expect(!installer.isMacFUSELocalAvailable(), "macFUSE 5.4 lacks the local Finder fix")
     try PropertyListSerialization.data(fromPropertyList: ["CFBundleShortVersionString": "5.5.0"], format: .xml, options: 0).write(to: plist)
     try expect(installer.isMacFUSELocalAvailable(), "macFUSE 5.5 should allow local mounts")
+}
+
+func testNTFSDeviceInventoryIncludesUnmountedExternalNTFS() throws {
+    let list: [String: Any] = ["AllDisksAndPartitions": [
+        ["DeviceIdentifier": "disk4", "Partitions": [
+            ["DeviceIdentifier": "disk4s1", "Content": "Windows_NTFS", "VolumeName": "Backup", "Size": 32_000_000_000],
+            ["DeviceIdentifier": "disk4s2", "Content": "Apple_APFS", "VolumeName": "Other", "Size": 1000]
+        ]]
+    ]]
+    let data = try PropertyListSerialization.data(fromPropertyList: list, format: .xml, options: 0)
+    let devices = NTFSDeviceInventory.parseList(data) { _ in
+        ["BusProtocol": "USB", "MountPoint": "", "WritableVolume": false]
+    }
+    try expect(devices.count == 1, "Only external NTFS partitions should be shown")
+    try expect(devices[0].bsdName == "disk4s1" && devices[0].name == "Backup", "Device identity/name lost")
+    try expect(devices[0].capacityBytes == 32_000_000_000 && devices[0].connection == "USB", "Device facts lost")
+    try expect(devices[0].mountPoint == nil && !devices[0].isWritable, "Unmounted disk must not be shown as writable")
+}
+
+func testNTFSDeviceInventoryDoesNotClaimFUSETMountOwnership() throws {
+    let record = NTFSVolume(bsdName: "disk4s1", volumeName: "USB", devicePath: "/dev/disk4s1",
+        mountPoint: "/Volumes/USB", mountedAt: Date(), backend: .fuseT, mediaRegistryID: 42)
+    try expect(NTFSDeviceInventory.hasUnverifiableFUSETRecord(record, bsdName: "disk4s1", mountPoint: nil),
+               "FUSE-T record alone cannot prove a writable mount")
+    try expect(!NTFSDeviceInventory.hasUnverifiableFUSETRecord(record, bsdName: "disk9s1", mountPoint: nil),
+               "A different disk must not inherit the record")
+    try expect(!NTFSDeviceInventory.hasUnverifiableFUSETRecord(record, bsdName: "disk4s1", mountPoint: "/Volumes/USB"),
+               "A live mount point has a direct status")
+}
+
+func testMacFUSESourceRejectsTamperedDownload() throws {
+    try expect(MacFUSEPackageSource.version == "5.5.0", "Installer source version must match supported local backend")
+    try expect(MacFUSEPackageSource.url.host == "github.com", "Installer must use official GitHub release")
+    try expect(MacFUSEPackageSource.packageSHA256.count == 64, "Privileged installer must pin the extracted package")
+    try expect(!MacFUSEPackageSource.isValid(Data("tampered".utf8)), "Changed installer must be rejected")
 }
 
 func testNTFSDriverInstallerHelperInstalledMatchesDaemonPlistPresence() throws {
@@ -2278,6 +2304,7 @@ func testNTFSAutoMountServiceUsesLocalDescriptorWhenSelected() throws {
     var launched = false
     var claimed = false
     var released = false
+    var macFUSEAvailable = false
     let service = NTFSAutoMountService(
         settingsStore: settings,
         driverInstaller: NTFSDriverInstaller(fuseTMarkerPath: marker.path,
@@ -2287,7 +2314,7 @@ func testNTFSAutoMountServiceUsesLocalDescriptorWhenSelected() throws {
         alertStore: AlertStore(directory: base.appendingPathComponent("alerts")),
         bundledInstallerPaths: bundled,
         logger: AutoVolumeLogger(directory: base.appendingPathComponent("logs")),
-        useLocalFSKit: true,
+        localFSKitAvailability: { macFUSEAvailable },
         localMountRunner: { fd, _, mountPoint, _ in
             launched = fcntl(fd, F_GETFD) >= 0 && mountPoint == "/Volumes/Clean"
             return NTFSHelperResponse(success: true, mountSource: "/dev/disk9s1")
@@ -2295,6 +2322,7 @@ func testNTFSAutoMountServiceUsesLocalDescriptorWhenSelected() throws {
         claimLocalDisk: { name, id in claimed = name == "disk4s1" && id == 42; return claimed },
         releaseLocalDisk: { name in released = name == "disk4s1" },
         diskIdentity: { _ in 42 })
+    macFUSEAvailable = true // The dependency was installed after the Agent started.
     service.handleDiskEligibleForReadWrite(bsdName: "disk4s1", devicePath: "/dev/disk4s1",
         volumeName: "Clean", mountPoint: "/Volumes/Clean",
         filesystemPersonality: "Windows_NTFS", mountedFileSystemName: "ntfs")
@@ -3270,14 +3298,16 @@ let tests: [(String, () throws -> Void)] = [
     ("NTFSMountPlanner mount uses bundled ntfs-3g", testNTFSMountPlannerMountUsesBundledNtfs3g),
     ("NTFSMountPlanner mount sets volname from volumeName", testNTFSMountPlannerMountSetsVolnameFromVolumeName),
     ("NTFSMountPlanner mount sanitizes commas in volume name", testNTFSMountPlannerMountSanitizesCommasInVolumeName),
-    ("NTFSMountPlanner mount appends remove_hiberfile when requested", testNTFSMountPlannerMountAppendsRemoveHiberfileWhenRequested),
-    ("NTFSMountPlanner mount omits remove_hiberfile by default", testNTFSMountPlannerMountOmitsRemoveHiberfileByDefault),
+    ("NTFSMountPlanner never deletes Windows hibernation file", testNTFSMountPlannerNeverDeletesHibernationFile),
     ("NTFSMountFailureClassifier recognizes hibernated exit code", testNTFSMountFailureClassifierRecognizesHibernatedExitCode),
     ("NTFSMountFailureClassifier treats other exit codes as other", testNTFSMountFailureClassifierTreatsOtherExitCodesAsOther),
     ("NTFSMountFailureClassifier does not treat device-open failure as hibernated", testNTFSMountFailureClassifierDoesNotTreatDeviceOpenFailureAsHibernated),
     ("NTFSDriverInstaller detects FUSE-T installed marker", testNTFSDriverInstallerDetectsFUSETInstalledMarker),
     ("NTFSDriverInstaller detects FUSE-T missing marker", testNTFSDriverInstallerDetectsFUSETMissingMarker),
     ("NTFSDriverInstaller requires macFUSE 5.5 for local mount", testNTFSDriverInstallerRequiresMacFUSE55ForLocalMount),
+    ("NTFS inventory includes unmounted external disk", testNTFSDeviceInventoryIncludesUnmountedExternalNTFS),
+    ("NTFS inventory keeps FUSE-T status unverified", testNTFSDeviceInventoryDoesNotClaimFUSETMountOwnership),
+    ("macFUSE source rejects changed installer", testMacFUSESourceRejectsTamperedDownload),
     ("NTFSDriverInstaller helper-installed matches daemon plist presence", testNTFSDriverInstallerHelperInstalledMatchesDaemonPlistPresence),
     ("NTFSDriverInstaller treats mismatched build stamp as not installed", testNTFSDriverInstallerTreatsMismatchedBuildStampAsNotInstalled),
     ("NTFSDriverInstaller install plan writes build stamp", testNTFSDriverInstallerInstallPlanWritesBuildStamp),

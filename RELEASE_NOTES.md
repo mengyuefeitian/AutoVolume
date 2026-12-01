@@ -1,3 +1,14 @@
+# NetDiskMount 1.0.27 Test Build
+
+- Settings → NTFS can download and verify the official macFUSE 5.5 installer and start installation with one click. macOS still requests administrator and File System Extension approval.
+- The volume list now discovers external NTFS disks independently of successful mounts and shows their name, size, connection type, mount state, usage (when available), and Finder location.
+- The macFUSE download is pinned to the official release SHA-256; the app does not bundle its binary. The bundled NTFS driver still installs when a disk is connected.
+- A Windows-hibernated NTFS volume is no longer forced writable by deleting its hibernation file; the system read-only fallback is preserved.
+- FUSE-T fallback mount status is marked unverified when the underlying disk cannot be matched reliably to the network-style mount.
+- 1.0.25 and 1.0.26 were internal builds and were not published.
+
+---
+
 # NetDiskMount 1.0.24 Test Build
 
 - Fix Finder copies to local NTFS volumes: NTFS-3G's macOS default disables extended attributes, while Finder requires them during a copy. Store macOS attributes in NTFS named streams on the local FSKit mount.

@@ -348,28 +348,14 @@ func handle(clientSocket: Int32) {
             let mountPlan = mountPlanner.mountReadWritePlan(devicePath: devicePath, mountPoint: mountPoint, volumeName: request.volumeName)
             let mountStart = DispatchTime.now().uptimeNanoseconds
             var mountResult = try commandRunner.run(mountPlan)
-            var mountDurationMs = (DispatchTime.now().uptimeNanoseconds - mountStart) / 1_000_000
+            let mountDurationMs = (DispatchTime.now().uptimeNanoseconds - mountStart) / 1_000_000
             log("ntfs-3g args=\(mountPlan.arguments) exitCode=\(mountResult.exitCode) stdout=\(mountResult.stdout) stderr=\(mountResult.stderr) duration_ms=\(mountDurationMs)")
 
-            var recoveredFromHibernation = false
             if NTFSMountFailureClassifier.classify(exitCode: mountResult.exitCode, stderr: mountResult.stderr) == .hibernated {
-                // The failed attempt above leaves nothing mounted at `mountPoint`, but
-                // diskarbitrationd races to remount the disk read-only (via its own FSKit
-                // fallback) the moment it notices the read-write attempt let go — that read-only
-                // mount must be cleared again before retrying, or ntfs-3g finds the mount point
-                // already occupied.
-                log("ntfs-3g reported NTFS_VOLUME_HIBERNATED for \(devicePath); retrying with remove_hiberfile")
-                let retryUnmountStart = DispatchTime.now().uptimeNanoseconds
-                let retryUnmountResult = try? commandRunner.run(mountPlanner.unmountReadOnlyPlan(mountPoint: mountPoint))
-                let retryUnmountDurationMs = (DispatchTime.now().uptimeNanoseconds - retryUnmountStart) / 1_000_000
-                log("pre-retry unmount \(mountPoint): exitCode=\(retryUnmountResult?.exitCode ?? -1) stderr=\(retryUnmountResult?.stderr ?? "n/a") duration_ms=\(retryUnmountDurationMs)")
-                try? FileManager.default.createDirectory(atPath: mountPoint, withIntermediateDirectories: true)
-                let retryPlan = mountPlanner.mountReadWritePlan(devicePath: devicePath, mountPoint: mountPoint, volumeName: request.volumeName, removeHiberfile: true)
-                let retryStart = DispatchTime.now().uptimeNanoseconds
-                mountResult = try commandRunner.run(retryPlan)
-                mountDurationMs = (DispatchTime.now().uptimeNanoseconds - retryStart) / 1_000_000
-                log("ntfs-3g retry (remove_hiberfile) args=\(retryPlan.arguments) exitCode=\(mountResult.exitCode) stdout=\(mountResult.stdout) stderr=\(mountResult.stderr) duration_ms=\(mountDurationMs)")
-                recoveredFromHibernation = mountResult.exitCode == 0
+                // Never discard a Windows hibernation session without the user's
+                // explicit decision. The caller restores the system's read-only
+                // mount after this failed read-write attempt.
+                log("ntfs-3g refused hibernated NTFS volume \(devicePath); keeping it read-only")
             }
 
             // ntfs-3g forks and daemonizes: its own process exiting 0 only means the parent
@@ -406,7 +392,7 @@ func handle(clientSocket: Int32) {
                 // actually mounted there (non-empty/busy), so this is safe either way.
                 rmdir(mountPoint)
             }
-            respond(NTFSHelperResponse(success: success, message: mountResult.stderr, recoveredFromHibernation: recoveredFromHibernation), on: clientSocket)
+            respond(NTFSHelperResponse(success: success, message: mountResult.stderr), on: clientSocket)
         case .unmountLocal:
             guard isSignedNTFSAgentPeer(socket: clientSocket) else {
                 respond(NTFSHelperResponse(success: false, message: "unauthorized local NTFS unmount"), on: clientSocket)

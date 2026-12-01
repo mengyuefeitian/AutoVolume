@@ -60,6 +60,7 @@ public final class NTFSAutoMountService {
     private let bundledInstallerPaths: NTFSBundledInstallerPaths
     private let logger: AutoVolumeLogger
     private let useLocalFSKit: Bool
+    private let localFSKitAvailability: (() -> Bool)?
     private let localMountRunner: (Int32, String, String, String) -> NTFSHelperResponse
     private let claimLocalDisk: (String, UInt64) -> Bool
     private let releaseLocalDisk: (String) -> Void
@@ -108,6 +109,7 @@ public final class NTFSAutoMountService {
         bundledInstallerPaths: NTFSBundledInstallerPaths = NTFSBundledInstallerPaths(),
         logger: AutoVolumeLogger = .ntfs,
         useLocalFSKit: Bool = false,
+        localFSKitAvailability: (() -> Bool)? = nil,
         localMountRunner: @escaping (Int32, String, String, String) -> NTFSHelperResponse = {
             NTFSLocalMountRunner.mount(descriptor: $0, executable: $1, mountPoint: $2, volumeName: $3)
         },
@@ -128,6 +130,7 @@ public final class NTFSAutoMountService {
         self.bundledInstallerPaths = bundledInstallerPaths
         self.logger = logger
         self.useLocalFSKit = useLocalFSKit
+        self.localFSKitAvailability = localFSKitAvailability
         self.localMountRunner = localMountRunner
         self.claimLocalDisk = claimLocalDisk
         self.releaseLocalDisk = releaseLocalDisk
@@ -143,6 +146,7 @@ public final class NTFSAutoMountService {
         filesystemPersonality: String?,
         mountedFileSystemName: String?
     ) {
+        let useLocalFSKit = localFSKitAvailability?() ?? self.useLocalFSKit
         guard NTFSDiskClassifier.isNTFSFileSystem(personality: filesystemPersonality) else { return }
         guard !NTFSDiskClassifier.isOwnedByOurDriver(mountedFileSystemName: mountedFileSystemName) else {
             logger.info("NTFS disk bsd=\(bsdName) kind=\(mountedFileSystemName ?? "unknown") name=\(volumeName) path=\(mountPoint) already owned by our driver, skipping")

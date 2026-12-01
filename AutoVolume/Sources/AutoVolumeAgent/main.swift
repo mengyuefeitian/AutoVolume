@@ -68,7 +68,7 @@ let ntfsLocalClaims = NTFSLocalClaimCoordinator()
 let ntfsAutoMountService = NTFSAutoMountService(
     alertStore: alertStore,
     bundledInstallerPaths: NTFSBundledInstallerPaths(bundle: Bundle(path: appResourcesPath) ?? Bundle.main),
-    useLocalFSKit: NTFSDriverInstaller().isMacFUSELocalAvailable(),
+    localFSKitAvailability: { NTFSDriverInstaller().isMacFUSELocalAvailable() },
     claimLocalDisk: { ntfsLocalClaims.claim($0, expectedMediaRegistryID: $1) },
     releaseLocalDisk: { ntfsLocalClaims.release($0) }
 )

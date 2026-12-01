@@ -9,6 +9,7 @@ public final class AppViewModel {
     public private(set) var alerts: [VolumeAlert] = []
     public private(set) var volumeStatuses: [VolumeConfig.ID: VolumeStatus] = [:]
     public private(set) var ntfsVolumes: [NTFSVolume] = []
+    public private(set) var ntfsDevices: [NTFSDevice] = []
     public var selectedVolumeID: VolumeConfig.ID?
     public var editorVolume: VolumeConfig?
     public var editorSessionID = UUID()
@@ -61,6 +62,7 @@ public final class AppViewModel {
     private let mountExposure: MountExposure
     private let settingsStore: AppSettingsStore
     private let ntfsMountedVolumesStore = NTFSMountedVolumesStore()
+    private var isRefreshingNTFSDevices = false
     private let fullDiskAccessChecker: FullDiskAccessChecker
     private let nfsExportLister: NFSExportListing
     /// Unmounting never prompts, so it can be bounded: with a hard NFS mount and the NAS away, an
@@ -223,6 +225,18 @@ public final class AppViewModel {
 
     public func refreshNTFSVolumes() {
         ntfsVolumes = (try? ntfsMountedVolumesStore.load()) ?? []
+    }
+
+    @MainActor
+    public func refreshNTFSDevicesAsync() async {
+        guard !isRefreshingNTFSDevices else { return }
+        isRefreshingNTFSDevices = true
+        defer { isRefreshingNTFSDevices = false }
+        let records = (try? ntfsMountedVolumesStore.load()) ?? []
+        let devices = await Task.detached(priority: .utility) {
+            NTFSDeviceInventory.discover(mountedRecords: records)
+        }.value
+        ntfsDevices = devices
     }
 
     public func clearAlerts() {

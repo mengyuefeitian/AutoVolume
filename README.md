@@ -101,7 +101,7 @@ SMB 默认使用 SMB2–SMB3 自动协商（不启用不安全的 SMB1），并�
 
 读写 NTFS 硬盘需要安装辅助驱动，首次使用及应用升级后可能需要输入管理员密码。未安装 macFUSE 时沿用 FUSE-T 挂载方式。
 
-如果希望每块 NTFS 硬盘直接出现在 Finder「位置」中，请从 [macFUSE 官方发布页](https://github.com/macfuse/macfuse/releases)安装 **5.5 或更新版本**，在「系统设置 → 通用 → 登录项与扩展 → 文件系统扩展」中启用 **macFUSE** 和 **macFUSE (local)**。macOS 15.4 及更新系统会在下次插盘时使用本地 FSKit 挂载；已挂载的磁盘需要先安全退出再重插。未启用扩展时，应用会保留系统原有的只读挂载并报告错误。
+如果希望每块 NTFS 硬盘直接出现在 Finder「位置」中，请在应用「设置 → NTFS」点击“下载并安装 macFUSE”。应用会从[官方发布页](https://github.com/macfuse/macfuse/releases)下载并校验 5.5 安装包，再请求 macOS 管理员授权。在「系统设置 → 通用 → 登录项与扩展 → 文件系统扩展」中启用 **macFUSE** 和 **macFUSE (local)**。macOS 15.4 及更新系统会在下次插盘时使用本地 FSKit 挂载；已挂载的磁盘需要先安全退出再重插。未启用扩展时，应用会保留系统原有的只读挂载并报告错误。
 
 </details>
 

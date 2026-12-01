@@ -117,6 +117,13 @@ extension L10nKey {
     public static let listClearAlerts = L10nKey(rawValue: "list.clearAlerts")
     public static let listNoAlerts = L10nKey(rawValue: "list.noAlerts")
     public static let listNtfsReadWriteBadge = L10nKey(rawValue: "list.ntfsReadWriteBadge")
+    public static let listNtfsDevices = L10nKey(rawValue: "list.ntfsDevices")
+    public static let listNtfsReadOnly = L10nKey(rawValue: "list.ntfsReadOnly")
+    public static let listNtfsUnmounted = L10nKey(rawValue: "list.ntfsUnmounted")
+    public static let listNtfsUnknown = L10nKey(rawValue: "list.ntfsUnknown")
+    public static let listNtfsUsed = L10nKey(rawValue: "list.ntfsUsed")
+    public static let listNtfsOpen = L10nKey(rawValue: "list.ntfsOpen")
+    public static let listNtfsEject = L10nKey(rawValue: "list.ntfsEject")
     public static let listIntervalMinutesShort = L10nKey(rawValue: "list.intervalMinutesShort")
 
     public static let editorTest = L10nKey(rawValue: "editor.test")
@@ -213,6 +220,12 @@ extension L10nKey {
     public static let settingsSectionNTFS = L10nKey(rawValue: "settings.sectionNTFS")
     public static let settingsNtfsAutoMount = L10nKey(rawValue: "settings.ntfsAutoMount")
     public static let settingsNtfsAutoMountHelp = L10nKey(rawValue: "settings.ntfsAutoMountHelp")
+    public static let settingsMacFUSETitle = L10nKey(rawValue: "settings.macFUSE.title")
+    public static let settingsMacFUSEInstalled = L10nKey(rawValue: "settings.macFUSE.installed")
+    public static let settingsMacFUSEMissing = L10nKey(rawValue: "settings.macFUSE.missing")
+    public static let settingsMacFUSEInstall = L10nKey(rawValue: "settings.macFUSE.install")
+    public static let settingsMacFUSEWorking = L10nKey(rawValue: "settings.macFUSE.working")
+    public static let settingsMacFUSEHelp = L10nKey(rawValue: "settings.macFUSE.help")
 
     // MARK: - Full Disk Access permission status (Settings)
 

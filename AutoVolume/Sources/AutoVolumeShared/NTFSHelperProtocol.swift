@@ -73,11 +73,8 @@ public struct NTFSHelperRequest: Codable, Equatable {
 public struct NTFSHelperResponse: Codable, Equatable {
     public var success: Bool
     public var message: String
-    /// Set when the helper had to retry the mount with `-o remove_hiberfile` because the first
-    /// attempt failed with ntfs-3g's documented hibernation exit code (see
-    /// `NTFSMountFailureClassifier`). Lets `NTFSAutoMountService` surface a one-time,
-    /// user-facing notice explaining why a hibernation state was cleared automatically, instead
-    /// of silently discarding Windows session state with no record of it.
+    /// Legacy response field retained for decoding older helper messages.
+    /// Current helpers never remove a Windows hibernation file automatically.
     public var recoveredFromHibernation: Bool
     /// Identifies a verified local FSKit mount after a successful user-session launch.
     public var mountSource: String?

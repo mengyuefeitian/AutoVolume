@@ -120,6 +120,8 @@ SHARED_SOURCES=(
   Sources/AutoVolumeShared/SMBPreferencesWriter.swift \
   Sources/AutoVolumeShared/AlertStore.swift \
   Sources/AutoVolumeShared/NTFSVolume.swift \
+  Sources/AutoVolumeShared/NTFSDeviceInventory.swift \
+  Sources/AutoVolumeShared/MacFUSEPackageSource.swift \
   Sources/AutoVolumeShared/NTFSMountedVolumesStore.swift \
   Sources/AutoVolumeShared/NTFSHelperProtocol.swift \
   Sources/AutoVolumeShared/NTFSMountPlanner.swift \
@@ -228,7 +230,8 @@ swiftc \
   Sources/AutoVolumeApp/ContentView.swift \
   Sources/AutoVolumeApp/LiquidGlass.swift \
   Sources/AutoVolumeApp/VolumeEditorView.swift \
-  Sources/AutoVolumeApp/SettingsView.swift
+  Sources/AutoVolumeApp/SettingsView.swift \
+  Sources/AutoVolumeApp/MacFUSEInstallation.swift
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resources"

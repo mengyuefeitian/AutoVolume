@@ -95,7 +95,7 @@ SMB negotiates SMB2–SMB3 (insecure SMB1 is never used) with optional SMB3 mult
 
 Writing to NTFS needs a helper driver. macOS may ask for an administrator password on first use and after app updates. Without macFUSE, the existing FUSE-T mount remains available.
 
-To show each NTFS disk directly under Finder's Locations, install **macFUSE 5.5 or newer** from its [official releases](https://github.com/macfuse/macfuse/releases). Under System Settings → General → Login Items & Extensions → File System Extensions, enable **macFUSE** and **macFUSE (local)**. On macOS 15.4 or newer, reconnect the drive to use the local FSKit mount. If the extension is unavailable, the app restores the system's read-only mount and reports the failure.
+To show each NTFS disk directly under Finder's Locations, click **Download and install macFUSE** in Settings → NTFS. The app downloads and verifies the 5.5 installer from the [official releases](https://github.com/macfuse/macfuse/releases), then asks macOS for administrator approval. Under System Settings → General → Login Items & Extensions → File System Extensions, enable **macFUSE** and **macFUSE (local)**. On macOS 15.4 or newer, reconnect the drive to use the local FSKit mount. If the extension is unavailable, the app restores the system's read-only mount and reports the failure.
 
 </details>
 

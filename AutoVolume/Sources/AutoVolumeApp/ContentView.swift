@@ -47,29 +47,45 @@ struct ContentView: View {
                 .keyboardShortcut("n")
             }
 
-            if viewModel.volumes.isEmpty && viewModel.ntfsVolumes.isEmpty {
+            if viewModel.volumes.isEmpty && viewModel.ntfsDevices.isEmpty {
                 ContentUnavailableView(L10n.t(.listEmptyTitle), systemImage: "externaldrive.badge.plus", description: Text(L10n.t(.listEmptyDescription)))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List {
-                if !viewModel.ntfsVolumes.isEmpty {
-                    Section {
-                        ForEach(viewModel.ntfsVolumes) { ntfsVolume in
-                            HStack(spacing: 12) {
-                                Image(systemName: "externaldrive.fill.badge.checkmark")
-                                    .foregroundStyle(.green)
-                                VStack(alignment: .leading) {
-                                    Text(ntfsVolume.volumeName).font(.headline)
-                                    Text(ntfsVolume.mountPoint)
-                                        .foregroundStyle(.secondary)
+                if !viewModel.ntfsDevices.isEmpty {
+                    Section(L10n.t(.listNtfsDevices)) {
+                        ForEach(viewModel.ntfsDevices) { device in
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "externaldrive.fill")
+                                        .foregroundStyle(device.isWritable ? .green : .orange)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(device.name).font(.headline)
+                                        Text("NTFS · \(device.connection) · \(ByteCountFormatter.string(fromByteCount: device.capacityBytes, countStyle: .file))")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Text(device.mountStateUnknown ? L10n.t(.listNtfsUnknown) :
+                                         device.mountPoint == nil ? L10n.t(.listNtfsUnmounted) :
+                                         (device.isWritable ? L10n.t(.listNtfsReadWriteBadge) : L10n.t(.listNtfsReadOnly)))
+                                        .font(.caption).foregroundStyle(device.isWritable ? .green : .secondary)
                                 }
-                                Spacer()
-                                Text(L10n.t(.listNtfsReadWriteBadge))
-                                    .font(.caption)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.green.opacity(0.15))
-                                    .clipShape(Capsule())
+                                if let used = device.usedBytes, device.capacityBytes > 0 {
+                                    ProgressView(value: min(Double(used) / Double(device.capacityBytes), 1))
+                                    Text(L10n.t(.listNtfsUsed,
+                                        ByteCountFormatter.string(fromByteCount: used, countStyle: .file),
+                                        ByteCountFormatter.string(fromByteCount: device.capacityBytes, countStyle: .file)))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                if let path = device.mountPoint {
+                                    HStack {
+                                        Text(path).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                        Spacer()
+                                        Button(L10n.t(.listNtfsOpen)) {
+                                            NSWorkspace.shared.open(URL(fileURLWithPath: path))
+                                        }.buttonStyle(.borderless)
+                                    }
+                                }
                             }
                             .padding(.vertical, 6)
                             .padding(.horizontal, 10)
@@ -160,9 +176,11 @@ struct ContentView: View {
         .legacyMaterialBackground()
         .onAppear {
             viewModel.refreshAlertsOnly()
+            Task { await viewModel.refreshNTFSDevicesAsync() }
         }
         .onReceive(Timer.publish(every: 10, on: .main, in: .common).autoconnect()) { _ in
             viewModel.refreshAlertsOnly()
+            Task { await viewModel.refreshNTFSDevicesAsync() }
         }
     }
 
