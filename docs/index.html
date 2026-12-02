@@ -514,6 +514,7 @@
           <span class="badge">SMB2-SMB3</span>
           <span class="badge">HTTPS WebDAV</span>
           <span class="badge">自动重连</span>
+          <span class="badge">NTFS 读写</span>
           <span class="badge">本地加密</span>
         </div>
         <div class="actions">
@@ -561,6 +562,8 @@
           <article class="card"><h3>目录直达</h3><p>支持挂载服务器内部目录，例如 SMB 的 share/folder；WebDAV 会解析真实挂载点，只打开最终目标窗口。</p></article>
           <article class="card"><h3>本地加密</h3><p>密码保存在本地加密文件中，不依赖钥匙串，错误输出会自动脱敏。</p></article>
           <article class="card"><h3>SMB2-SMB3</h3><p>默认支持 SMB2 到 SMB3 自动协商，不启用 SMB1，并可配置 SMB3 Multichannel。</p></article>
+          <article class="card"><h3>NTFS 移动硬盘读写</h3><p>插入 NTFS 硬盘时自动接管系统的只读挂载，直接以读写方式挂载，Finder 中只出现一份。失败时自动回退为系统只读挂载。</p></article>
+          <article class="card"><h3>安全退出</h3><p>退出前检查磁盘是否有程序正在读写：空闲才卸载并交还系统（只读）；使用中则拒绝退出并列出进程名和 PID，绝不强制卸载。</p></article>
           <article class="card"><h3>手动控制</h3><p>列表内支持挂载、卸载、编辑和移除。手动卸载只是临时操作，启用状态下仍会按检查间隔保活。</p></article>
         </div>
       </div>
@@ -595,7 +598,7 @@
     <section id="download">
       <div class="wrap">
         <h2>下载</h2>
-        <p class="section-lead">最新正式版本为 0.1.47。请在 GitHub Releases 下载 DMG，并拖入 Applications 安装。</p>
+        <p class="section-lead">最新正式版本为 1.1.0，提供 Apple 芯片（arm64）和 Intel（x86_64）两个安装包。请在 GitHub Releases 下载对应 DMG，并拖入 Applications 安装。</p>
         <div class="actions">
           <a class="button primary" href="https://github.com/mengyuefeitian/AutoVolume/releases/latest">下载最新版</a>
           <a class="button secondary" href="#features">查看功能</a>
