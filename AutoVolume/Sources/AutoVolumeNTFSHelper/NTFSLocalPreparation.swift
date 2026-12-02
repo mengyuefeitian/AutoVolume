@@ -104,35 +104,41 @@ func localSnapshot(bsdName: String) -> NTFSLocalSnapshot? {
 /// Opens only the validated external NTFS slice; the caller must close the FD.
 /// The device is re-identified after unmount and again after opening so a reused
 /// BSD name cannot silently redirect a mount to another disk.
+///
+/// `deviceIsMounted == false` is the intercepted path: the Agent refused the
+/// system's mount, so the disk must already be unmounted and is never unmounted
+/// here, and the mount folder must not be a mount point and must be empty.
 func prepareLocalNTFSDescriptor(devicePath: String, mountPoint: String, userID: uid_t,
                                 expectedMediaRegistryID: UInt64,
-                                commandRunner: CommandRunner) throws -> Int32 {
+                                commandRunner: CommandRunner,
+                                deviceIsMounted: Bool) throws -> Int32 {
     let bsdName = String(devicePath.dropFirst("/dev/".count))
     guard let before = localSnapshot(bsdName: bsdName),
-          before.mediaRegistryID == expectedMediaRegistryID,
-          NTFSLocalDevicePolicy.accepts(before.facts, expectedBSDName: bsdName,
-                                        expectedMountPoint: mountPoint) else {
+          before.mediaRegistryID == expectedMediaRegistryID else {
         throw NSError(domain: "NetDiskMount.NTFS", code: 1,
                       userInfo: [NSLocalizedDescriptionKey: "Not an external mounted NTFS partition"])
     }
-    let unmount = try commandRunner.run(CommandPlan(executable: "/usr/sbin/diskutil",
-                                                     arguments: ["unmount", devicePath]))
-    guard unmount.exitCode == 0, !isStillAMountPoint(mountPoint) else {
-        throw NSError(domain: "NetDiskMount.NTFS", code: 2,
-                      userInfo: [NSLocalizedDescriptionKey: "Could not unmount the system NTFS volume"])
-    }
-    var after: NTFSLocalSnapshot?
-    for _ in 0..<20 {
-        if let candidate = localSnapshot(bsdName: bsdName),
-           before == candidate, candidate.facts.mountPoint.isEmpty {
-            after = candidate
-            break
+    if deviceIsMounted {
+        guard NTFSLocalDevicePolicy.accepts(before.facts, expectedBSDName: bsdName,
+                                            expectedMountPoint: mountPoint) else {
+            throw NSError(domain: "NetDiskMount.NTFS", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Not an external mounted NTFS partition"])
         }
-        usleep(100_000)
-    }
-    guard after != nil else {
-        throw NSError(domain: "NetDiskMount.NTFS", code: 3,
-                      userInfo: [NSLocalizedDescriptionKey: "NTFS device changed during preparation"])
+        try unmountSystemNTFSVolume(devicePath: devicePath, mountPoint: mountPoint,
+                                    bsdName: bsdName, before: before, commandRunner: commandRunner)
+    } else {
+        guard NTFSLocalDevicePolicy.acceptsUnmounted(before.facts, expectedBSDName: bsdName) else {
+            throw NSError(domain: "NetDiskMount.NTFS", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Not an external unmounted NTFS partition"])
+        }
+        guard NTFSHelperRequestValidator.directChildNameUnderVolumes(mountPoint) != nil else {
+            throw NSError(domain: "NetDiskMount.NTFS", code: 14,
+                          userInfo: [NSLocalizedDescriptionKey: "NTFS mount folder must be directly under /Volumes"])
+        }
+        guard !isStillAMountPoint(mountPoint) else {
+            throw NSError(domain: "NetDiskMount.NTFS", code: 12,
+                          userInfo: [NSLocalizedDescriptionKey: "NTFS mount folder is already a mount point"])
+        }
     }
 
     // The raw character device rejects some unaligned NTFS metadata reads.
@@ -158,30 +164,11 @@ func prepareLocalNTFSDescriptor(devicePath: String, mountPoint: String, userID: 
             throw NSError(domain: "NetDiskMount.NTFS", code: 6,
                           userInfo: [NSLocalizedDescriptionKey: "NTFS device identity changed after opening"])
         }
-        if lstat(mountPoint, &node) != 0 {
-            guard errno == ENOENT, mkdir(mountPoint, 0o700) == 0,
-                  lstat(mountPoint, &node) == 0 else {
-                throw NSError(domain: "NetDiskMount.NTFS", code: 7,
-                              userInfo: [NSLocalizedDescriptionKey: "Could not prepare NTFS mount folder"])
-            }
-        } else {
-            guard (node.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
-                throw NSError(domain: "NetDiskMount.NTFS", code: 8,
-                              userInfo: [NSLocalizedDescriptionKey: "NTFS mount folder is not a directory"])
-            }
-        }
-        let directoryFD = open(mountPoint, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard directoryFD >= 0 else {
-            throw NSError(domain: "NetDiskMount.NTFS", code: 9,
-                          userInfo: [NSLocalizedDescriptionKey: "Could not open NTFS mount folder safely"])
-        }
+        let directoryFD = try deviceIsMounted
+            ? openMountFolderByPath(mountPoint)
+            : openInterceptedMountFolder(mountPoint)
         defer { close(directoryFD) }
-        var checkedDirectory = stat()
         guard let account = getpwuid(userID),
-              fstat(directoryFD, &checkedDirectory) == 0,
-              checkedDirectory.st_dev == node.st_dev,
-              checkedDirectory.st_ino == node.st_ino,
-              (checkedDirectory.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
               fchown(directoryFD, userID, account.pointee.pw_gid) == 0,
               fchmod(directoryFD, 0o700) == 0 else {
             throw NSError(domain: "NetDiskMount.NTFS", code: 10,
@@ -191,5 +178,146 @@ func prepareLocalNTFSDescriptor(devicePath: String, mountPoint: String, userID: 
     } catch {
         close(fd)
         throw error
+    }
+}
+
+/// Runs `diskutil unmount` on the system's mount and waits until the same
+/// device reports no mount point.
+private func unmountSystemNTFSVolume(devicePath: String, mountPoint: String, bsdName: String,
+                                     before: NTFSLocalSnapshot,
+                                     commandRunner: CommandRunner) throws {
+    let unmount = try commandRunner.run(CommandPlan(executable: "/usr/sbin/diskutil",
+                                                     arguments: ["unmount", devicePath]))
+    guard unmount.exitCode == 0, !isStillAMountPoint(mountPoint) else {
+        throw NSError(domain: "NetDiskMount.NTFS", code: 2,
+                      userInfo: [NSLocalizedDescriptionKey: "Could not unmount the system NTFS volume"])
+    }
+    var after: NTFSLocalSnapshot?
+    for _ in 0..<20 {
+        if let candidate = localSnapshot(bsdName: bsdName),
+           before == candidate, candidate.facts.mountPoint.isEmpty {
+            after = candidate
+            break
+        }
+        usleep(100_000)
+    }
+    guard after != nil else {
+        throw NSError(domain: "NetDiskMount.NTFS", code: 3,
+                      userInfo: [NSLocalizedDescriptionKey: "NTFS device changed during preparation"])
+    }
+}
+
+/// The mounted-disk path's folder handling, unchanged: the folder is the
+/// system's own former mount point, created if `diskutil` removed it.
+/// Returns a verified directory FD the caller must close.
+private func openMountFolderByPath(_ mountPoint: String) throws -> Int32 {
+    var node = stat()
+    if lstat(mountPoint, &node) != 0 {
+        guard errno == ENOENT, mkdir(mountPoint, 0o700) == 0,
+              lstat(mountPoint, &node) == 0 else {
+            throw NSError(domain: "NetDiskMount.NTFS", code: 7,
+                          userInfo: [NSLocalizedDescriptionKey: "Could not prepare NTFS mount folder"])
+        }
+    } else {
+        guard (node.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
+            throw NSError(domain: "NetDiskMount.NTFS", code: 8,
+                          userInfo: [NSLocalizedDescriptionKey: "NTFS mount folder is not a directory"])
+        }
+    }
+    let directoryFD = open(mountPoint, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard directoryFD >= 0 else {
+        throw NSError(domain: "NetDiskMount.NTFS", code: 9,
+                      userInfo: [NSLocalizedDescriptionKey: "Could not open NTFS mount folder safely"])
+    }
+    var checkedDirectory = stat()
+    guard fstat(directoryFD, &checkedDirectory) == 0,
+          checkedDirectory.st_dev == node.st_dev,
+          checkedDirectory.st_ino == node.st_ino,
+          (checkedDirectory.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
+        close(directoryFD)
+        throw NSError(domain: "NetDiskMount.NTFS", code: 10,
+                      userInfo: [NSLocalizedDescriptionKey: "Could not grant access to NTFS mount folder"])
+    }
+    return directoryFD
+}
+
+/// The intercepted path's folder handling. Every step is relative to an FD for
+/// `/Volumes` itself, with a single-component name, so no path component can be
+/// swapped for a symlink. The opened folder must sit on the same device as
+/// `/Volumes` (a mount root would not) and must be empty. Returns a verified
+/// directory FD the caller must close.
+private func openInterceptedMountFolder(_ mountPoint: String) throws -> Int32 {
+    func failure(_ code: Int, _ message: String) -> NSError {
+        NSError(domain: "NetDiskMount.NTFS", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+    guard let name = NTFSHelperRequestValidator.directChildNameUnderVolumes(mountPoint) else {
+        throw failure(14, "NTFS mount folder must be directly under /Volumes")
+    }
+    let volumesFD = open("/Volumes", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard volumesFD >= 0 else { throw failure(7, "Could not prepare NTFS mount folder") }
+    defer { close(volumesFD) }
+    var volumes = stat()
+    guard fstat(volumesFD, &volumes) == 0 else { throw failure(7, "Could not prepare NTFS mount folder") }
+
+    var node = stat()
+    if fstatat(volumesFD, name, &node, AT_SYMLINK_NOFOLLOW) != 0 {
+        guard errno == ENOENT, mkdirat(volumesFD, name, 0o700) == 0,
+              fstatat(volumesFD, name, &node, AT_SYMLINK_NOFOLLOW) == 0 else {
+            throw failure(7, "Could not prepare NTFS mount folder")
+        }
+    }
+    guard (node.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
+        throw failure(8, "NTFS mount folder is not a directory")
+    }
+    let directoryFD = openat(volumesFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard directoryFD >= 0 else { throw failure(9, "Could not open NTFS mount folder safely") }
+    do {
+        var checkedDirectory = stat()
+        guard fstat(directoryFD, &checkedDirectory) == 0,
+              checkedDirectory.st_dev == node.st_dev,
+              checkedDirectory.st_ino == node.st_ino,
+              (checkedDirectory.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
+            throw failure(10, "Could not grant access to NTFS mount folder")
+        }
+        // A volume mounted on the folder shows its root here, on another device.
+        guard checkedDirectory.st_dev == volumes.st_dev else {
+            throw failure(12, "NTFS mount folder is already a mount point")
+        }
+        // Checked on the verified FD (not by path) and before the folder is handed
+        // to the user, so a pre-existing folder with content is never chowned.
+        guard try isEmptyDirectory(directoryFD) else {
+            throw failure(11, "NTFS mount folder is not empty")
+        }
+        return directoryFD
+    } catch {
+        close(directoryFD)
+        throw error
+    }
+}
+
+/// Reads the directory through a close-on-exec duplicate of `directoryFD`, so the
+/// check applies to the already-verified directory and not to whatever the path
+/// names now. A read failure throws (code 13) rather than counting as empty.
+private func isEmptyDirectory(_ directoryFD: Int32) throws -> Bool {
+    let readError = NSError(domain: "NetDiskMount.NTFS", code: 13,
+                            userInfo: [NSLocalizedDescriptionKey: "Could not read NTFS mount folder"])
+    let duplicate = fcntl(directoryFD, F_DUPFD_CLOEXEC, 0)
+    guard duplicate >= 0 else { throw readError }
+    guard let directory = fdopendir(duplicate) else {
+        close(duplicate)
+        throw readError
+    }
+    defer { closedir(directory) }
+    rewinddir(directory)
+    while true {
+        errno = 0
+        guard let entry = readdir(directory) else {
+            guard errno == 0 else { throw readError }
+            return true
+        }
+        let name = withUnsafeBytes(of: entry.pointee.d_name) { raw in
+            String(decoding: raw.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
+        }
+        if name != "." && name != ".." { return false }
     }
 }

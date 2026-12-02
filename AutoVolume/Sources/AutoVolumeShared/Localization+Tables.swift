@@ -11,7 +11,7 @@ let enTable: [String: String] = [
     "alert.ntfs.onboarding": "NTFS drive \"%1$@\" detected. Turn on Settings → NTFS → \"Automatically mount external NTFS drives read-write\" to mount it read-write.",
     "alert.ntfs.installFailed": "NTFS driver installation failed or was canceled. \"%1$@\" remains read-only. Turn Settings → NTFS → \"Automatically mount external NTFS drives read-write\" off and back on to retry.",
     "alert.ntfs.mountFailed": "NTFS drive \"%1$@\" failed to mount read-write: %2$@. It remains read-only.",
-    "alert.ntfs.hibernationRecovered": "NTFS drive \"%1$@\" was left hibernated by Windows (Fast Startup or sleep). NetDiskMount cleared the hibernation state and mounted it read-write automatically.",
+    "alert.ntfs.hibernatedReadOnly": "\"%1$@\" is in a Windows hibernation / Fast Startup state, so it was mounted read-only to protect your data. In Windows, choose Shut Down instead of Sleep, or turn off Fast Startup, and it will mount read-write next time.",
     "error.connectivity.webdav.unauthorized": "WebDAV authentication failed (401 Unauthorized). Check the username, password, and account permission for this remote path.",
     "error.connectivity.webdav.forbidden": "WebDAV access was denied (403 Forbidden). Check whether this account can access the configured remote path.",
     "error.connectivity.webdav.notFound": "WebDAV remote path was not found. Check the remote path format and folder name.",
@@ -154,7 +154,17 @@ let enTable: [String: String] = [
 
     "settings.tab.general": "General",
     "settings.tab.ntfs": "NTFS",
-    "settings.tab.about": "About"
+    "settings.tab.about": "About",
+    "quit.busy.title": "%1$@ is in use, so NetDiskMount can't quit yet",
+    "quit.busy.message": "To keep your data intact, stop these apps from reading or writing the disk, then quit again:\n\n%1$@",
+    "quit.busy.more": "…and %1$@ more",
+    "quit.busy.noProcesses.message": "NetDiskMount couldn't tell which app is using the disk. If you quit anyway, the disk stays mounted read-write and no transfer is interrupted.",
+    "quit.unconfirmed.title": "Can't confirm the disk is idle",
+    "quit.unconfirmed.message": "NetDiskMount couldn't confirm whether the NTFS disk is being read or written. If you quit anyway, the disk stays mounted read-write and no transfer is interrupted.",
+    "quit.button.retryQuit": "Retry Quit",
+    "quit.button.retry": "Retry",
+    "quit.button.cancel": "Cancel",
+    "quit.button.quitAnyway": "Quit Anyway"
 ]
 
 let zhTable: [String: String] = [
@@ -164,7 +174,7 @@ let zhTable: [String: String] = [
     "alert.ntfs.onboarding": "检测到 NTFS 硬盘「%1$@」。前往 设置 → NTFS →「自动以读写方式挂载 NTFS 外接硬盘」开启后即可以读写方式挂载。",
     "alert.ntfs.installFailed": "NTFS 驱动安装失败或被取消，「%1$@」已保留为只读。可在 设置 → NTFS 中关闭再开启「自动以读写方式挂载 NTFS 外接硬盘」以重试。",
     "alert.ntfs.mountFailed": "NTFS 硬盘「%1$@」读写挂载失败：%2$@。已保留为只读。",
-    "alert.ntfs.hibernationRecovered": "NTFS 硬盘「%1$@」处于 Windows 休眠/快速启动状态，NetDiskMount 已自动清除该状态并完成读写挂载。",
+    "alert.ntfs.hibernatedReadOnly": "「%1$@」处于 Windows 休眠/快速启动状态，为保护数据已以只读方式挂载。请在 Windows 中选择\"关机\"而非\"睡眠\"，或关闭\"快速启动\"，下次即可读写。",
     "error.connectivity.webdav.unauthorized": "WebDAV 身份验证失败（401 Unauthorized）。请检查用户名、密码以及该远程路径的账号权限。",
     "error.connectivity.webdav.forbidden": "WebDAV 访问被拒绝（403 Forbidden）。请检查该账号是否有权访问所配置的远程路径。",
     "error.connectivity.webdav.notFound": "未找到 WebDAV 远程路径。请检查远程路径格式和文件夹名称。",
@@ -307,7 +317,17 @@ let zhTable: [String: String] = [
 
     "settings.tab.general": "通用",
     "settings.tab.ntfs": "NTFS",
-    "settings.tab.about": "关于"
+    "settings.tab.about": "关于",
+    "quit.busy.title": "%1$@ 正在被使用，暂时不能退出",
+    "quit.busy.message": "为保证数据完整，请先停止这些程序对该磁盘的读写，然后再退出：\n\n%1$@",
+    "quit.busy.more": "……还有 %1$@ 个",
+    "quit.busy.noProcesses.message": "未能确定是哪个程序在使用该磁盘。如果选择\"仍然退出\"，磁盘保持读写挂载，不会打断任何传输。",
+    "quit.unconfirmed.title": "无法确认磁盘是否空闲",
+    "quit.unconfirmed.message": "无法确认 NTFS 磁盘是否正在读写。选择\"仍然退出\"时磁盘保持读写挂载，不会打断任何传输。",
+    "quit.button.retryQuit": "重试退出",
+    "quit.button.retry": "重试",
+    "quit.button.cancel": "取消",
+    "quit.button.quitAnyway": "仍然退出"
 ]
 
 let koTable: [String: String] = [
@@ -317,7 +337,7 @@ let koTable: [String: String] = [
     "alert.ntfs.onboarding": "NTFS 드라이브 \"%1$@\"이(가) 감지되었습니다. 설정 → NTFS → \"외장 NTFS 드라이브를 읽기/쓰기로 자동 마운트\"를 켜면 읽기/쓰기 방식으로 마운트할 수 있습니다.",
     "alert.ntfs.installFailed": "NTFS 드라이버 설치에 실패했거나 취소되었습니다. \"%1$@\"은(는) 읽기 전용으로 유지됩니다. 설정 → NTFS에서 \"외장 NTFS 드라이브를 읽기/쓰기로 자동 마운트\"를 껐다가 다시 켜서 재시도하세요.",
     "alert.ntfs.mountFailed": "NTFS 드라이브 \"%1$@\" 읽기/쓰기 마운트에 실패했습니다: %2$@. 읽기 전용으로 유지됩니다.",
-    "alert.ntfs.hibernationRecovered": "NTFS 드라이브 \"%1$@\"가 Windows 최대 절전 모드/빠른 시작 상태였습니다. NetDiskMount가 이 상태를 자동으로 정리하고 읽기/쓰기로 마운트했습니다.",
+    "alert.ntfs.hibernatedReadOnly": "\"%1$@\"이(가) Windows 최대 절전 모드/빠른 시작 상태여서 데이터 보호를 위해 읽기 전용으로 마운트했습니다. Windows에서 \"절전\" 대신 \"시스템 종료\"를 선택하거나 \"빠른 시작\"을 끄면 다음에는 읽기/쓰기로 마운트됩니다.",
     "error.connectivity.webdav.unauthorized": "WebDAV 인증에 실패했습니다 (401 Unauthorized). 사용자 이름, 비밀번호, 이 원격 경로에 대한 계정 권한을 확인하세요.",
     "error.connectivity.webdav.forbidden": "WebDAV 접근이 거부되었습니다 (403 Forbidden). 이 계정이 설정된 원격 경로에 접근할 수 있는지 확인하세요.",
     "error.connectivity.webdav.notFound": "WebDAV 원격 경로를 찾을 수 없습니다. 원격 경로 형식과 폴더 이름을 확인하세요.",
@@ -460,7 +480,17 @@ let koTable: [String: String] = [
 
     "settings.tab.general": "일반",
     "settings.tab.ntfs": "NTFS",
-    "settings.tab.about": "정보"
+    "settings.tab.about": "정보",
+    "quit.busy.title": "%1$@ 디스크가 사용 중이어서 NetDiskMount를 아직 종료할 수 없습니다",
+    "quit.busy.message": "데이터를 안전하게 보호하려면 다음 앱이 디스크를 읽거나 쓰지 않도록 중지한 후 다시 종료하세요:\n\n%1$@",
+    "quit.busy.more": "…외 %1$@개",
+    "quit.busy.noProcesses.message": "어떤 앱이 디스크를 사용 중인지 확인하지 못했습니다. \"그래도 종료\"를 선택하면 디스크는 읽기/쓰기로 마운트된 상태로 유지되며 진행 중인 전송은 중단되지 않습니다.",
+    "quit.unconfirmed.title": "디스크가 유휴 상태인지 확인할 수 없음",
+    "quit.unconfirmed.message": "NTFS 디스크를 읽거나 쓰는 중인지 확인할 수 없습니다. \"그래도 종료\"를 선택하면 디스크는 읽기/쓰기로 마운트된 상태로 유지되며 진행 중인 전송은 중단되지 않습니다.",
+    "quit.button.retryQuit": "다시 종료 시도",
+    "quit.button.retry": "다시 시도",
+    "quit.button.cancel": "취소",
+    "quit.button.quitAnyway": "그래도 종료"
 ]
 
 let jaTable: [String: String] = [
@@ -470,7 +500,7 @@ let jaTable: [String: String] = [
     "alert.ntfs.onboarding": "NTFS ドライブ「%1$@」を検出しました。設定 → NTFS →「外付け NTFS ドライブを読み書きで自動マウント」を有効にすると読み書きでマウントできます。",
     "alert.ntfs.installFailed": "NTFS ドライバのインストールに失敗またはキャンセルされました。「%1$@」は読み取り専用のままです。設定 → NTFS で「外付け NTFS ドライブを読み書きで自動マウント」をオフにしてから再度オンにして再試行してください。",
     "alert.ntfs.mountFailed": "NTFS ドライブ「%1$@」の読み書きマウントに失敗しました: %2$@。読み取り専用のままです。",
-    "alert.ntfs.hibernationRecovered": "NTFS ドライブ「%1$@」は Windows の休止状態/高速スタートアップのままでした。NetDiskMount が自動的にこの状態を解除し、読み書きでマウントしました。",
+    "alert.ntfs.hibernatedReadOnly": "「%1$@」は Windows の休止状態/高速スタートアップの状態にあるため、データを保護するために読み取り専用でマウントしました。Windows で「スリープ」ではなく「シャットダウン」を選ぶか、「高速スタートアップ」をオフにすると、次回は読み書きでマウントできます。",
     "error.connectivity.webdav.unauthorized": "WebDAV の認証に失敗しました（401 Unauthorized）。ユーザー名、パスワード、このリモートパスへのアカウント権限を確認してください。",
     "error.connectivity.webdav.forbidden": "WebDAV へのアクセスが拒否されました（403 Forbidden）。このアカウントが設定されたリモートパスにアクセスできるか確認してください。",
     "error.connectivity.webdav.notFound": "WebDAV のリモートパスが見つかりませんでした。リモートパスの形式とフォルダ名を確認してください。",
@@ -613,7 +643,17 @@ let jaTable: [String: String] = [
 
     "settings.tab.general": "一般",
     "settings.tab.ntfs": "NTFS",
-    "settings.tab.about": "このアプリについて"
+    "settings.tab.about": "このアプリについて",
+    "quit.busy.title": "%1$@ が使用中のため、NetDiskMount をまだ終了できません",
+    "quit.busy.message": "データを保護するため、以下のアプリによるディスクの読み書きを停止してから、もう一度終了してください：\n\n%1$@",
+    "quit.busy.more": "…ほか %1$@ 個",
+    "quit.busy.noProcesses.message": "どのアプリがディスクを使用しているか特定できませんでした。「それでも終了」を選ぶと、ディスクは読み書き可能なままマウントされ、転送は中断されません。",
+    "quit.unconfirmed.title": "ディスクがアイドル状態か確認できません",
+    "quit.unconfirmed.message": "NTFS ディスクが読み書き中かどうか確認できませんでした。「それでも終了」を選ぶと、ディスクは読み書き可能なままマウントされ、転送は中断されません。",
+    "quit.button.retryQuit": "終了を再試行",
+    "quit.button.retry": "再試行",
+    "quit.button.cancel": "キャンセル",
+    "quit.button.quitAnyway": "それでも終了"
 ]
 
 let ruTable: [String: String] = [
@@ -623,7 +663,7 @@ let ruTable: [String: String] = [
     "alert.ntfs.onboarding": "Обнаружен диск NTFS «%1$@». Включите в настройках NTFS → «Автоматически подключать внешние диски NTFS для чтения и записи», чтобы подключить его для чтения и записи.",
     "alert.ntfs.installFailed": "Не удалось установить драйвер NTFS, либо установка была отменена. «%1$@» остаётся доступным только для чтения. Выключите и снова включите в настройках NTFS → «Автоматически подключать внешние диски NTFS для чтения и записи», чтобы повторить попытку.",
     "alert.ntfs.mountFailed": "Не удалось подключить диск NTFS «%1$@» для чтения и записи: %2$@. Диск остаётся доступным только для чтения.",
-    "alert.ntfs.hibernationRecovered": "Диск NTFS «%1$@» находился в состоянии гибернации/быстрого запуска Windows. NetDiskMount автоматически сбросил это состояние и подключил диск для чтения и записи.",
+    "alert.ntfs.hibernatedReadOnly": "«%1$@» находится в состоянии гибернации/быстрого запуска Windows, поэтому для защиты данных диск подключён только для чтения. В Windows выберите «Завершение работы» вместо «Спящего режима» или отключите «Быстрый запуск» — в следующий раз диск подключится для чтения и записи.",
     "error.connectivity.webdav.unauthorized": "Ошибка аутентификации WebDAV (401 Unauthorized). Проверьте имя пользователя, пароль и права доступа учётной записи к этому удалённому пути.",
     "error.connectivity.webdav.forbidden": "Доступ к WebDAV запрещён (403 Forbidden). Проверьте, есть ли у этой учётной записи доступ к настроенному удалённому пути.",
     "error.connectivity.webdav.notFound": "Удалённый путь WebDAV не найден. Проверьте формат удалённого пути и имя папки.",
@@ -766,5 +806,15 @@ let ruTable: [String: String] = [
 
     "settings.tab.general": "Общие",
     "settings.tab.ntfs": "NTFS",
-    "settings.tab.about": "О программе"
+    "settings.tab.about": "О программе",
+    "quit.busy.title": "%1$@ используется, поэтому NetDiskMount пока не может завершить работу",
+    "quit.busy.message": "Чтобы сохранить данные в целости, остановите чтение и запись диска этими приложениями, затем снова завершите работу:\n\n%1$@",
+    "quit.busy.more": "…и ещё %1$@",
+    "quit.busy.noProcesses.message": "NetDiskMount не удалось определить, какое приложение использует диск. Если выбрать «Всё равно выйти», диск останется подключённым для чтения и записи, и ни одна передача не будет прервана.",
+    "quit.unconfirmed.title": "Не удаётся подтвердить, что диск не используется",
+    "quit.unconfirmed.message": "NetDiskMount не удалось определить, идёт ли чтение или запись на диск NTFS. Если выбрать «Всё равно выйти», диск останется подключённым для чтения и записи, и ни одна передача не будет прервана.",
+    "quit.button.retryQuit": "Повторить выход",
+    "quit.button.retry": "Повторить",
+    "quit.button.cancel": "Отмена",
+    "quit.button.quitAnyway": "Всё равно выйти"
 ]

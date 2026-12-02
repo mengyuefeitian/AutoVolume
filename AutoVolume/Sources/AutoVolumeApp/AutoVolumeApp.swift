@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusBarController: StatusBarController?
     private var stallWatchdog: MainThreadStallWatchdog?
     private var updateService: UpdateService?
+    private var quitFlow: NTFSQuitFlow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AutoVolumeLogger.migrateLegacyLogIfNeeded()
@@ -23,7 +24,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         watchdog.start()
         stallWatchdog = watchdog
         applyStoredLanguage()
-        let updateService = UpdateService()
+        let quitFlow = NTFSQuitFlow()
+        self.quitFlow = quitFlow
+        let updateService = UpdateService(quitFlow: quitFlow)
         self.updateService = updateService
         statusBarController = StatusBarController(viewModel: sharedAutoVolumeViewModel, updateService: updateService)
         AutoVolumeLogger.shared.info("NetDiskMount launched")
@@ -62,6 +65,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             $0.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
         }
         AutoVolumeLogger.shared.info("Environment app=\(version)(\(build)) macOS=\(ProcessInfo.processInfo.operatingSystemVersionString) arch=\(arch)")
+    }
+
+    /// Also called on logout/shutdown; a busy NTFS disk blocks those too (spec 6.5), and macOS
+    /// reports that NetDiskMount interrupted the logout.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let quitFlow else { return .terminateNow }
+        // Sparkle's relaunch right after an approved `.update` flow.
+        if quitFlow.consumeRelaunchApproval() { return .terminateNow }
+        guard NTFSQuitFlow.mightHaveLiveMounts() else { return .terminateNow }
+        // A reply(false) from a second request would cancel the termination the first one is deciding.
+        guard !quitFlow.isRunning else {
+            AutoVolumeLogger.shared.info("Quit ignored: a quit check is already running")
+            return .terminateCancel
+        }
+        quitFlow.run(reason: .quit) { canQuit in
+            NSApp.reply(toApplicationShouldTerminate: canQuit)
+        }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {

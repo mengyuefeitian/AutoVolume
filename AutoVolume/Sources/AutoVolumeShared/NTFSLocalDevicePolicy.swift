@@ -32,14 +32,12 @@ public struct NTFSLocalDeviceFacts {
 }
 
 public enum NTFSLocalDevicePolicy {
-    public static func accepts(_ facts: NTFSLocalDeviceFacts,
-                               expectedBSDName: String,
-                               expectedMountPoint: String) -> Bool {
+    /// True when the device is an external, writable, local NTFS partition slice.
+    /// Deliberately ignores the mount point: callers decide what mount state they accept.
+    public static func isEligibleExternalNTFSSlice(_ facts: NTFSLocalDeviceFacts) -> Bool {
         let slicePattern = #"^disk[0-9]+s[0-9]+$"#
-        guard facts.bsdName == expectedBSDName,
-              let range = facts.bsdName.range(of: slicePattern, options: .regularExpression),
+        guard let range = facts.bsdName.range(of: slicePattern, options: .regularExpression),
               range == facts.bsdName.startIndex..<facts.bsdName.endIndex,
-              facts.mountPoint == expectedMountPoint,
               !facts.isInternal, !facts.isWhole, facts.isLeaf,
               facts.isWritable, !facts.isNetwork else { return false }
         let deviceProtocol = facts.deviceProtocol.lowercased()
@@ -47,5 +45,22 @@ public enum NTFSLocalDevicePolicy {
               !deviceProtocol.contains("disk image"),
               !deviceProtocol.contains("virtual") else { return false }
         return facts.volumeKind.lowercased() == "ntfs" || facts.mediaContent == "Windows_NTFS"
+    }
+
+    /// Accepts a slice that is already mounted at `expectedMountPoint`.
+    public static func accepts(_ facts: NTFSLocalDeviceFacts,
+                               expectedBSDName: String,
+                               expectedMountPoint: String) -> Bool {
+        facts.bsdName == expectedBSDName
+            && facts.mountPoint == expectedMountPoint
+            && isEligibleExternalNTFSSlice(facts)
+    }
+
+    /// Accepts a slice the system has not mounted (the intercepted case).
+    public static func acceptsUnmounted(_ facts: NTFSLocalDeviceFacts,
+                                        expectedBSDName: String) -> Bool {
+        facts.bsdName == expectedBSDName
+            && facts.mountPoint.isEmpty
+            && isEligibleExternalNTFSSlice(facts)
     }
 }

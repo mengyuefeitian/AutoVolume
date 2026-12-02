@@ -33,9 +33,19 @@ public enum NTFSHelperAction: String, Codable, Equatable {
     case unmount
     case unmountLocal
     case prepareLocalMount
+    /// Like `prepareLocalMount`, but for a disk whose system mount the Agent refused:
+    /// the device is unmounted and the helper must not run `diskutil unmount`.
+    case prepareInterceptedLocalMount
     /// Probes whether this daemon's process has Full Disk Access, independent of any
     /// particular volume — see `checkFullDiskAccess()` in `NTFSPrivilegedHelper/main.swift`.
     case checkFullDiskAccess
+    /// Lists processes holding files open on one of our NTFS mounts (quit-time busy check).
+    case listOpenFiles
+    /// Quit-time unmount of one of our NTFS mounts. Never forced.
+    case unmountGraceful
+    /// Removes our own empty mount folder after a failed local mount, so the system's read-only
+    /// mount gets the plain name instead of "<name> 1". Never unmounts anything.
+    case removeMountFolder
 }
 
 public struct NTFSHelperRequest: Codable, Equatable {
@@ -78,13 +88,49 @@ public struct NTFSHelperResponse: Codable, Equatable {
     public var recoveredFromHibernation: Bool
     /// Identifies a verified local FSKit mount after a successful user-session launch.
     public var mountSource: String?
+    /// Set when a failed mount was refused because Windows left the volume
+    /// hibernated. Optional so responses from older helpers still decode.
+    public var isHibernated: Bool?
+    /// Unfiltered `lsof` result for `.listOpenFiles`; nil on failure. The caller
+    /// applies `NTFSBusyProcesses.userVisible`.
+    public var busyProcesses: [NTFSBusyProcess]?
 
     public init(success: Bool, message: String = "", recoveredFromHibernation: Bool = false,
-                mountSource: String? = nil) {
+                mountSource: String? = nil, isHibernated: Bool? = nil,
+                busyProcesses: [NTFSBusyProcess]? = nil) {
         self.success = success
         self.message = message
         self.recoveredFromHibernation = recoveredFromHibernation
         self.mountSource = mountSource
+        self.isHibernated = isHibernated
+        self.busyProcesses = busyProcesses
+    }
+
+    /// Maps an `openFilesPlan` run to a response. `success: false` means "cannot
+    /// confirm the volume is idle", which blocks the unmount, so success is only
+    /// reported when lsof's answer is unambiguous:
+    /// - exit 0 with at least one parsed process: busy, list returned.
+    /// - exit 1 with empty stdout and empty stderr: nothing open. (With `-b`, lsof
+    ///   also exits 1 with empty stdout for a path it cannot stat, but then prints
+    ///   a "status error" on stderr, so stderr must be empty.)
+    /// - anything else, including a timeout and exit 0 with nothing parsed (for
+    ///   example undecodable output): not confirmed.
+    public static func listOpenFiles(from result: CommandResult) -> NTFSHelperResponse {
+        let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.exitCode == 0 {
+            let processes = NTFSBusyProcesses.parseLsofFields(result.stdout)
+            guard !processes.isEmpty else {
+                return NTFSHelperResponse(success: false, message: "lsof reported open files but none could be read")
+            }
+            return NTFSHelperResponse(success: true, busyProcesses: processes)
+        }
+        if result.exitCode == 1,
+           result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           stderr.isEmpty {
+            return NTFSHelperResponse(success: true, busyProcesses: [])
+        }
+        return NTFSHelperResponse(success: false,
+            message: stderr.isEmpty ? "lsof exited with code \(result.exitCode)" : stderr)
     }
 }
 
@@ -116,22 +162,50 @@ public enum NTFSHelperWireFormat {
 }
 
 public enum NTFSHelperRequestValidator {
+    /// The single path component of `/Volumes/<name>`, or nil for anything else
+    /// (nested paths, empty, `.`/`..`, NUL). The helper creates the intercepted
+    /// mount folder relative to a `/Volumes` directory FD with this name, so no
+    /// intermediate component can be swapped for a symlink.
+    public static func directChildNameUnderVolumes(_ path: String) -> String? {
+        let prefix = "/Volumes/"
+        guard path.hasPrefix(prefix) else { return nil }
+        let name = String(path.dropFirst(prefix.count))
+        guard !name.isEmpty, name != ".", name != "..",
+              !name.contains("/"), !name.contains("\u{0}") else { return nil }
+        return name
+    }
+
     public static func validate(_ request: NTFSHelperRequest) -> String? {
         // Has no mountPoint of its own — it probes a fixed device, not anything under /Volumes.
         guard request.action != .checkFullDiskAccess else { return nil }
         guard request.mountPoint.hasPrefix("/Volumes/") else {
             return "mountPoint must be under /Volumes"
         }
-        if (request.action == .mount || request.action == .prepareLocalMount), request.devicePath == nil {
+        if [.mount, .prepareLocalMount, .prepareInterceptedLocalMount].contains(request.action),
+           request.devicePath == nil {
             return "devicePath is required for mount"
         }
+        if [.prepareInterceptedLocalMount, .removeMountFolder].contains(request.action),
+           directChildNameUnderVolumes(request.mountPoint) == nil {
+            return "mountPoint must be a folder directly under /Volumes"
+        }
         if request.action == .unmountLocal {
-            guard let source = request.mountSource,
-                  source.range(of: #"^/dev/disk[0-9]+s[0-9]+$"#,
-                               options: .regularExpression) != nil else {
+            guard let source = request.mountSource, isLocalPartitionSource(source) else {
                 return "mountSource is required for local unmount"
             }
         }
+        if [.listOpenFiles, .unmountGraceful].contains(request.action),
+           let source = request.mountSource, !isLocalPartitionSource(source) {
+            return "mountSource must be a /dev/diskNsN partition"
+        }
         return nil
+    }
+
+    /// Whole-string match, so ICU's `$` cannot accept a trailing newline.
+    private static func isLocalPartitionSource(_ source: String) -> Bool {
+        guard let range = source.range(of: #"^/dev/disk[0-9]+s[0-9]+$"#, options: .regularExpression) else {
+            return false
+        }
+        return range == source.startIndex..<source.endIndex
     }
 }

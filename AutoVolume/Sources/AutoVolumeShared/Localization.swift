@@ -88,7 +88,7 @@ extension L10nKey {
     public static let alertNTFSOnboarding = L10nKey(rawValue: "alert.ntfs.onboarding")
     public static let alertNTFSInstallFailed = L10nKey(rawValue: "alert.ntfs.installFailed")
     public static let alertNTFSMountFailed = L10nKey(rawValue: "alert.ntfs.mountFailed")
-    public static let alertNTFSHibernationRecovered = L10nKey(rawValue: "alert.ntfs.hibernationRecovered")
+    public static let alertNTFSHibernatedReadOnly = L10nKey(rawValue: "alert.ntfs.hibernatedReadOnly")
 
     public static let errorConnectivityWebDAVUnauthorized = L10nKey(rawValue: "error.connectivity.webdav.unauthorized")
     public static let errorConnectivityWebDAVForbidden = L10nKey(rawValue: "error.connectivity.webdav.forbidden")
@@ -242,6 +242,19 @@ extension L10nKey {
     public static let settingsTabGeneral = L10nKey(rawValue: "settings.tab.general")
     public static let settingsTabNTFS = L10nKey(rawValue: "settings.tab.ntfs")
     public static let settingsTabAbout = L10nKey(rawValue: "settings.tab.about")
+
+    // MARK: - Safe quit with a read-write NTFS mount (spec 6.5)
+
+    public static let quitBusyTitle = L10nKey(rawValue: "quit.busy.title")
+    public static let quitBusyMessage = L10nKey(rawValue: "quit.busy.message")
+    public static let quitBusyMore = L10nKey(rawValue: "quit.busy.more")
+    public static let quitBusyNoProcessesMessage = L10nKey(rawValue: "quit.busy.noProcesses.message")
+    public static let quitUnconfirmedTitle = L10nKey(rawValue: "quit.unconfirmed.title")
+    public static let quitUnconfirmedMessage = L10nKey(rawValue: "quit.unconfirmed.message")
+    public static let quitButtonRetryQuit = L10nKey(rawValue: "quit.button.retryQuit")
+    public static let quitButtonRetry = L10nKey(rawValue: "quit.button.retry")
+    public static let quitButtonCancel = L10nKey(rawValue: "quit.button.cancel")
+    public static let quitButtonQuitAnyway = L10nKey(rawValue: "quit.button.quitAnyway")
 }
 
 extension Notification.Name {

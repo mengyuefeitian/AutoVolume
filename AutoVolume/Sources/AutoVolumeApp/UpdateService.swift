@@ -13,8 +13,10 @@ final class UpdateService: NSObject, @MainActor SPUStandardUserDriverDelegate, @
     /// Feed chosen by the last probe; scheduled background checks use it between refreshes.
     private var activeFeed: URL?
     private var refreshTimer: Timer?
+    private let quitFlow: NTFSQuitFlow
 
-    override init() {
+    init(quitFlow: NTFSQuitFlow) {
+        self.quitFlow = quitFlow
         super.init()
         controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: self)
         controller.updater.automaticallyChecksForUpdates = UpdateSchedule.automaticallyChecks
@@ -53,9 +55,36 @@ final class UpdateService: NSObject, @MainActor SPUStandardUserDriverDelegate, @
         activeFeed?.absoluteString
     }
 
+    /// A relaunch quits the App, so a read-write NTFS disk must be handed back first (spec 6.5).
+    /// If the user cancels, the handler is never called: the update stays downloaded and installs
+    /// on the next quit.
+    func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem,
+                 untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {
+        guard NTFSQuitFlow.mightHaveLiveMounts() else { return false }
+        AutoVolumeLogger.shared.info("Update \(item.displayVersionString) relaunch postponed until NTFS disks are handed back")
+        quitFlow.run(reason: .update) { [quitFlow] canQuit in
+            guard canQuit else { return }
+            // Sparkle terminates the App right after this; let that one terminate through.
+            quitFlow.grantRelaunchApproval()
+            installHandler()
+        }
+        return true
+    }
+
     // Menu-bar (LSUIElement) app: opt into gentle reminders so scheduled
     // checks surface the update window in front instead of behind other apps.
     var supportsGentleScheduledUpdateReminders: Bool { true }
+
+    // Sparkle's modal alerts open at normal level; our floating settings/editor windows would sit on
+    // top of them while the app-modal loop blocks every click, freezing the app. Lower them for the
+    // alert's lifetime.
+    func standardUserDriverWillShowModalAlert() {
+        ModalAlertLayering.willShowAlert()
+    }
+
+    func standardUserDriverDidShowModalAlert() {
+        ModalAlertLayering.didShowAlert()
+    }
 
     func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState) {
         if handleShowingUpdate {

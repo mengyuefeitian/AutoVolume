@@ -3,6 +3,10 @@ import Darwin
 import DiskArbitration
 import AutoVolumeShared
 
+// The quit-channel server writes replies to an App that may already have hung up; a write to a
+// closed socket must fail with EPIPE instead of killing the Agent.
+signal(SIGPIPE, SIG_IGN)
+
 AutoVolumeLogger.migrateLegacyLogIfNeeded()
 
 let sessionFilePath = parsedSessionFilePath(arguments: CommandLine.arguments)
@@ -61,16 +65,27 @@ var lastKnownManagedMountPoints: Set<String> = []
 let agentExecutableURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
 let appResourcesPath = agentExecutableURL.deletingLastPathComponent().path // .../AutoVolume.app/Contents/Resources
 let ntfsLocalClaims = NTFSLocalClaimCoordinator()
+/// What the mount-approval callback decides from. Thread-safe: read on `ntfsApprovalQueue`,
+/// written by `ntfsDiskQueue` (via the service) and by the main-thread check cycle.
+let ntfsApprovalState = NTFSMountApprovalState()
 // Shares the Agent's own `alertStore` instance (declared above) rather than default-constructing
 // a second one: both point at the same alerts.json, and now that NTFS handling runs on its own
 // queue (see `ntfsDiskQueue` below) concurrently with the main-thread check cycle, two separate
 // instances — each locking only itself — would not actually serialize access to that shared file.
+/// Shared with the service so a cancelled quit can clear it: otherwise a disk mounted read-write
+/// less than 30s before the hand-back would have its remount debounced and stay read-only.
+let ntfsRemountDebouncer = NTFSRemountDebouncer()
 let ntfsAutoMountService = NTFSAutoMountService(
     alertStore: alertStore,
+    debouncer: ntfsRemountDebouncer,
     bundledInstallerPaths: NTFSBundledInstallerPaths(bundle: Bundle(path: appResourcesPath) ?? Bundle.main),
     localFSKitAvailability: { NTFSDriverInstaller().isMacFUSELocalAvailable() },
     claimLocalDisk: { ntfsLocalClaims.claim($0, expectedMediaRegistryID: $1) },
-    releaseLocalDisk: { ntfsLocalClaims.release($0) }
+    releaseLocalDisk: { ntfsLocalClaims.release($0) },
+    approvalState: ntfsApprovalState,
+    // Runs on ntfsDiskQueue right before an intercepted mount: `ntfsApprovalState`'s session flag is
+    // refreshed only once a minute, and the App may have quit or crashed since.
+    isAppSessionActive: { appSessionIsActive() }
 )
 
 func logEnvironmentLine() {
@@ -171,8 +186,182 @@ func startNTFSDiskWatcher() {
     DARegisterDiskDisappearedCallback(session, nil, disappearedCallback, nil)
 }
 
+/// The mount-approval callback runs here, not on the main run loop: the main thread runs the
+/// network-volume check cycle, and diskarbitrationd would wait on it. Unlike the note above
+/// about DA callbacks on main, this separate session is serviced only by this queue.
+let ntfsApprovalQueue = DispatchQueue(label: "com.autovolume.agent.ntfsApproval")
+/// Kept in a global so the session, and with it the approval callback, stays alive.
+var ntfsApprovalSession: DASession?
+
+/// Builds the device facts from a DA description. A missing key is read conservatively, so the
+/// policy fails closed (no protocol, internal, whole, not a leaf, read-only, network).
+func approvalDeviceFacts(bsdName: String, description: [String: Any]) -> NTFSLocalDeviceFacts {
+    func string(_ key: CFString) -> String { description[key as String] as? String ?? "" }
+    func bool(_ key: CFString, missing: Bool) -> Bool { description[key as String] as? Bool ?? missing }
+    return NTFSLocalDeviceFacts(
+        bsdName: bsdName,
+        volumeKind: string(kDADiskDescriptionVolumeKindKey),
+        mediaContent: string(kDADiskDescriptionMediaContentKey),
+        deviceProtocol: string(kDADiskDescriptionDeviceProtocolKey),
+        isInternal: bool(kDADiskDescriptionDeviceInternalKey, missing: true),
+        isWhole: bool(kDADiskDescriptionMediaWholeKey, missing: true),
+        isLeaf: bool(kDADiskDescriptionMediaLeafKey, missing: false),
+        isWritable: bool(kDADiskDescriptionMediaWritableKey, missing: false),
+        isNetwork: bool(kDADiskDescriptionVolumeNetworkKey, missing: true),
+        mountPoint: ""
+    )
+}
+
+/// Spec 6.3: the callback only reads memory and returns. The read-write mount itself runs on
+/// `ntfsDiskQueue`: `diskutil mount` inside it waits for this queue to approve, so running it
+/// here would deadlock.
+func startNTFSMountApproval() {
+    guard let session = DASessionCreate(kCFAllocatorDefault) else {
+        AutoVolumeLogger.ntfs.warning("NTFS mount approval: could not create a DiskArbitration session")
+        return
+    }
+    DASessionSetDispatchQueue(session, ntfsApprovalQueue)
+    let callback: DADiskMountApprovalCallback = { disk, _ in
+        guard let namePtr = DADiskGetBSDName(disk) else { return nil }
+        let bsdName = String(cString: namePtr)
+        guard !bsdName.isEmpty else { return nil }
+        let description = DADiskCopyDescription(disk) as? [String: Any] ?? [:]
+        let volumeKind = description[kDADiskDescriptionVolumeKindKey as String] as? String
+        let mediaRegistryID = NTFSPhysicalIdentity.registryID(for: bsdName)
+        let input = NTFSMountApprovalInput(
+            bsdName: bsdName,
+            volumeKind: volumeKind,
+            mediaRegistryID: mediaRegistryID,
+            // Without a media ID the read-write mount cannot start; fail open to the legacy path.
+            isEligibleDevice: mediaRegistryID != nil && NTFSLocalDevicePolicy.isEligibleExternalNTFSSlice(
+                approvalDeviceFacts(bsdName: bsdName, description: description)
+            )
+        )
+        let decision = ntfsApprovalState.decide(input)
+        // Logging rewrites the log file, so skip plain approvals of unrelated volumes (DMGs, Time Machine).
+        if decision != .approve || volumeKind?.lowercased().contains("ntfs") == true {
+            AutoVolumeLogger.ntfs.info("NTFS mount approval bsd=\(bsdName) kind=\(volumeKind ?? "none") decision=\(decision)")
+        }
+        switch decision {
+        case .approve:
+            return nil
+        case .dissent(let scheduleMount):
+            if scheduleMount {
+                let volumeName = description[kDADiskDescriptionVolumeNameKey as String] as? String ?? bsdName
+                ntfsDiskQueue.async {
+                    ntfsAutoMountService.handleInterceptedDisk(
+                        bsdName: bsdName,
+                        volumeName: volumeName,
+                        mediaRegistryID: mediaRegistryID
+                    )
+                }
+            }
+            return Unmanaged.passRetained(DADissenterCreate(
+                kCFAllocatorDefault,
+                DAReturn(kDAReturnNotPermitted),
+                "NetDiskMount mounts this disk read-write" as CFString
+            ))
+        }
+    }
+    DARegisterDiskMountApprovalCallback(session, nil, callback, nil)
+    ntfsApprovalSession = session
+}
+
+/// Spec 6.5 safe quit. Only ever called on `ntfsDiskQueue` (the coordinator is not thread-safe).
+let ntfsQuitCoordinator = NTFSQuitCoordinator(
+    helperClient: NTFSHelperClient(),
+    mountedVolumesStore: NTFSMountedVolumesStore(),
+    commandRunner: commandRunner,
+    approvalState: ntfsApprovalState,
+    releaseLocalDisk: { ntfsLocalClaims.release($0) },
+    remountReadWrite: { volume in
+        // The hand-back mounted the disk read-only through `diskutil mount`, so it is now an ordinary
+        // system mount: the disk-watcher path turns it back into a read-write mount.
+        ntfsDiskQueue.async {
+            ntfsRemountDebouncer.clear(bsdName: volume.bsdName)
+            if let session = DASessionCreate(kCFAllocatorDefault),
+               let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, volume.bsdName) {
+                handleDiskDescriptionIfEligible(disk, event: "quit-cancelled")
+            } else {
+                AutoVolumeLogger.ntfs.warning("NTFS quit cancelled: could not look up \(volume.bsdName) to remount it read-write")
+            }
+            ntfsAutoMountService.refreshApprovalState()
+        }
+    }
+)
+
+/// One short line for the log: volume names with the processes (name and PID) holding them.
+func describeQuitOutcome(_ outcome: NTFSQuitOutcome) -> String {
+    switch outcome {
+    case .ready:
+        return "ready"
+    case .busy(let volumes):
+        let details = volumes.map { volume in
+            let processes = volume.processes.map { "\($0.name)(\($0.pid))" }.joined(separator: ", ")
+            return "\(volume.volumeName) [\(processes)]"
+        }
+        return "busy: " + details.joined(separator: "; ")
+    case .unconfirmed(let message):
+        return "unconfirmed: \(message)"
+    }
+}
+
+/// Runs on the quit-channel server's own thread. Never touches the main queue directly:
+/// `releaseLocalDisk` inside the coordinator already does `DispatchQueue.main.sync`.
+func handleQuitChannelRequest(_ request: NTFSQuitChannelRequest) -> NTFSQuitOutcome {
+    let outcome: NTFSQuitOutcome = ntfsDiskQueue.sync {
+        switch request.command {
+        case .prepare:
+            return ntfsQuitCoordinator.prepareQuit(reason: request.reason)
+        case .cancel:
+            ntfsQuitCoordinator.cancelQuit()
+            return .ready
+        }
+    }
+    AutoVolumeLogger.ntfs.info("NTFS quit request command=\(request.command.rawValue) reason=\(request.reason.rawValue) outcome=\(describeQuitOutcome(outcome))")
+    return outcome
+}
+
+let quitServer = NTFSQuitChannelServer(path: NTFSQuitChannel.defaultSocketPath, handler: handleQuitChannelRequest)
+
+/// Main thread only. Set while an app-gone hand-back attempt is queued or running on
+/// `ntfsDiskQueue`, so a slow attempt never has a second one piling up behind it.
+var isAppGoneQuitAttemptInFlight = false
+/// Main thread only. The session state seen by the previous `runCheckCycle`; nil before the first.
+var previousSessionActive: Bool?
+/// A quit normally ends within seconds: `.ready` is followed by the App terminating, anything else
+/// clears the quitting state at once. Still quitting this long while the App runs means its Cancel
+/// was lost (or a Sparkle install was aborted after `.ready`), leaving disks read-only and interception off.
+let staleQuitTimeout: TimeInterval = 120
+
+/// Spec 6.5 "非正常退出": the App is gone, so try a graceful hand-back once per tick. Never forces;
+/// a busy or unconfirmed result is only logged and retried on the next tick.
+func attemptAppGoneHandBack() {
+    guard !isAppGoneQuitAttemptInFlight else { return }
+    isAppGoneQuitAttemptInFlight = true
+    ntfsDiskQueue.async {
+        let outcome = ntfsQuitCoordinator.prepareQuit(reason: .appGone)
+        AutoVolumeLogger.ntfs.info("NTFS app-gone hand-back outcome=\(describeQuitOutcome(outcome))")
+        DispatchQueue.main.async {
+            isAppGoneQuitAttemptInFlight = false
+        }
+    }
+}
+
 ntfsAutoMountService.restoreClaimsForActiveLocalMounts()
+// Interception stays off (readiness false) until this first refresh has run; that is intended.
+ntfsDiskQueue.sync {
+    ntfsAutoMountService.refreshApprovalState()
+}
+ntfsApprovalState.setSessionActive(appSessionIsActive())
+startNTFSMountApproval()
 startNTFSDiskWatcher()
+do {
+    try quitServer.start()
+} catch {
+    // The Agent still works; the App gets no answer and offers "Quit Anyway".
+    AutoVolumeLogger.ntfs.warning("NTFS quit channel could not start: \(error)")
+}
 
 let networkPathWatcher = NetworkPathWatcher()
 networkPathWatcher.start {
@@ -300,14 +489,38 @@ func performCheckCycle(bypassSchedule: Bool) {
 /// LaunchAgent and exit the process; that stays exclusive to the periodic tick, matching the
 /// original behavior.
 func runCheckCycle(bypassSchedule: Bool, reason: String?) {
-    guard appSessionIsActive() else {
+    let isSessionActive = appSessionIsActive()
+    ntfsApprovalState.setSessionActive(isSessionActive)
+    if previousSessionActive == false && isSessionActive {
+        // The App relaunched after a crash: give back read-write to any disk handed back meanwhile.
+        AutoVolumeLogger.ntfs.info("App session is active again; cancelling the app-gone NTFS hand-back")
+        ntfsDiskQueue.async {
+            ntfsQuitCoordinator.cancelQuit()
+        }
+    }
+    previousSessionActive = isSessionActive
+    if isSessionActive && ntfsApprovalState.isQuittingLongerThan(staleQuitTimeout) {
+        AutoVolumeLogger.ntfs.warning("NTFS quit has been pending for over \(Int(staleQuitTimeout))s while the App runs; cancelling it")
+        ntfsDiskQueue.async {
+            // Re-checked here: a new prepare may have started while this waited in the queue.
+            guard ntfsApprovalState.isQuittingLongerThan(staleQuitTimeout) else { return }
+            ntfsQuitCoordinator.cancelQuit()
+        }
+    }
+    guard isSessionActive else {
         if !bypassSchedule {
-            if ntfsLocalClaims.hasActiveClaims || ntfsAutoMountService.hasActiveLocalMounts() {
+            if ntfsLocalClaims.hasActiveClaims || !NTFSLiveReadWriteMounts.current().isEmpty {
                 AutoVolumeLogger.ntfs.info("Keeping Agent alive while local NTFS volume is mounted")
+                attemptAppGoneHandBack()
+                return
+            }
+            if isAppGoneQuitAttemptInFlight {
+                // Its mounts are already gone, but exiting now could cut off the read-only hand-back.
                 return
             }
             AutoVolumeLogger.shared.info("Agent session is inactive; cleaning up")
             cleanupOrphanedLaunchAgent()
+            quitServer.stop()
             exit(0)
         }
         return
@@ -338,6 +551,7 @@ func runOnce() {
     ntfsDiskQueue.async {
         ntfsAutoMountService.reconcileInactiveLocalMounts()
         ntfsAutoMountService.restoreClaimsForActiveLocalMounts()
+        ntfsAutoMountService.refreshApprovalState()
     }
     runCheckCycle(bypassSchedule: false, reason: nil)
 }

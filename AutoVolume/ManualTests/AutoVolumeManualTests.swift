@@ -1657,6 +1657,52 @@ func testNTFSHelperRequestValidatorRejectsMountActionWithoutDevicePath() throws 
     try expect(error != nil, "A mount action without devicePath must be rejected")
 }
 
+func testNTFSHelperValidatorRequiresDeviceForInterceptedPreparation() throws {
+    try expect(NTFSHelperRequestValidator.validate(NTFSHelperRequest(action: .prepareInterceptedLocalMount,
+        mountPoint: "/Volumes/X")) != nil, "device path required")
+    try expect(NTFSHelperRequestValidator.validate(NTFSHelperRequest(action: .prepareInterceptedLocalMount,
+        devicePath: "/dev/disk4s1", mountPoint: "/Volumes/X", expectedMediaRegistryID: 1)) == nil, "valid request")
+    try expect(NTFSHelperRequestValidator.validate(NTFSHelperRequest(action: .prepareInterceptedLocalMount,
+        devicePath: "/dev/disk4s1", mountPoint: "/tmp/X")) != nil, "must stay under /Volumes")
+}
+
+func testNTFSHelperValidatorRequiresDirectChildOfVolumesForInterceptedPreparation() throws {
+    try expect(NTFSHelperRequestValidator.validate(NTFSHelperRequest(action: .prepareInterceptedLocalMount,
+        devicePath: "/dev/disk4s1", mountPoint: "/Volumes/A/B", expectedMediaRegistryID: 1)) != nil,
+        "nested folder must be rejected")
+    try expect(NTFSHelperRequestValidator.validate(NTFSHelperRequest(action: .prepareInterceptedLocalMount,
+        devicePath: "/dev/disk4s1", mountPoint: "/Volumes/../etc", expectedMediaRegistryID: 1)) != nil,
+        "dot-dot name must be rejected")
+    try expect(NTFSHelperRequestValidator.validate(NTFSHelperRequest(action: .prepareLocalMount,
+        devicePath: "/dev/disk4s1", mountPoint: "/Volumes/A/B", expectedMediaRegistryID: 1)) == nil,
+        "mounted-disk preparation keeps its existing rules")
+}
+
+func testNTFSHelperDirectChildOfVolumesName() throws {
+    try expect(NTFSHelperRequestValidator.directChildNameUnderVolumes("/Volumes/My Disk 1") == "My Disk 1", "plain name")
+    try expect(NTFSHelperRequestValidator.directChildNameUnderVolumes("/Volumes/A/B") == nil, "nested")
+    try expect(NTFSHelperRequestValidator.directChildNameUnderVolumes("/Volumes/A/") == nil, "trailing slash")
+    try expect(NTFSHelperRequestValidator.directChildNameUnderVolumes("/Volumes/") == nil, "empty name")
+    try expect(NTFSHelperRequestValidator.directChildNameUnderVolumes("/Volumes/.") == nil, "dot")
+    try expect(NTFSHelperRequestValidator.directChildNameUnderVolumes("/Volumes/..") == nil, "dot-dot")
+    try expect(NTFSHelperRequestValidator.directChildNameUnderVolumes("/tmp/X") == nil, "outside /Volumes")
+    try expect(NTFSHelperRequestValidator.directChildNameUnderVolumes("/Volumes/X\u{0}") == nil, "NUL byte")
+}
+
+func testNTFSHelperClientPrepareLocalMountGuardsActionBeforeConnecting() throws {
+    // No socket exists at this path: an accepted action fails at connect,
+    // a rejected one never gets that far.
+    let client = NTFSHelperClient(socketPath: "/nonexistent/autovolume-test.sock")
+    let rejected = client.prepareLocalMount(NTFSHelperRequest(action: .mount,
+        devicePath: "/dev/disk4s1", mountPoint: "/Volumes/X"))
+    try expect(rejected.0.message == "invalid local NTFS request" && rejected.1 == nil,
+               "non-prepare action must be rejected before connecting")
+    let intercepted = client.prepareLocalMount(NTFSHelperRequest(action: .prepareInterceptedLocalMount,
+        devicePath: "/dev/disk4s1", mountPoint: "/Volumes/X", expectedMediaRegistryID: 1))
+    try expect(intercepted.0.message.hasPrefix("could not connect") && intercepted.1 == nil,
+               "intercepted preparation must pass the client action guard")
+}
+
 func testNTFSHelperRequestValidatorRejectsLocalPreparationWithoutDevicePath() throws {
     let request = NTFSHelperRequest(action: .prepareLocalMount, mountPoint: "/Volumes/USB")
     try expect(NTFSHelperRequestValidator.validate(request) == "devicePath is required for mount", "Local preparation must require an explicit device")
@@ -1683,6 +1729,20 @@ func testNTFSLocalDevicePolicyRejectsUnsafeTargets() throws {
     try expect(!NTFSLocalDevicePolicy.accepts(unsafe, expectedBSDName: "disk4s1", expectedMountPoint: "/Volumes/Clean"), "Disk image must fail")
     try expect(!NTFSLocalDevicePolicy.accepts(externalSlice, expectedBSDName: "disk9s1", expectedMountPoint: "/Volumes/Clean"), "Wrong BSD name must fail")
     try expect(!NTFSLocalDevicePolicy.accepts(externalSlice, expectedBSDName: "disk4s1", expectedMountPoint: "/Volumes/Other"), "Wrong mount point must fail")
+}
+
+func testNTFSLocalDevicePolicyAcceptsUnmountedExternalSliceOnly() throws {
+    let unmounted = NTFSLocalDeviceFacts(bsdName: "disk4s1", volumeKind: "ntfs", mediaContent: "Windows_NTFS",
+        isInternal: false, isWhole: false, isLeaf: true, isWritable: true, isNetwork: false, mountPoint: "")
+    try expect(NTFSLocalDevicePolicy.acceptsUnmounted(unmounted, expectedBSDName: "disk4s1"), "unmounted external NTFS slice")
+    var mounted = unmounted; mounted.mountPoint = "/Volumes/X"
+    try expect(!NTFSLocalDevicePolicy.acceptsUnmounted(mounted, expectedBSDName: "disk4s1"), "a mounted slice is not the intercepted case")
+    var internalDisk = unmounted; internalDisk.isInternal = true
+    try expect(!NTFSLocalDevicePolicy.acceptsUnmounted(internalDisk, expectedBSDName: "disk4s1"), "internal disk (Boot Camp) refused")
+    var image = unmounted; image.deviceProtocol = "Disk Image"
+    try expect(!NTFSLocalDevicePolicy.acceptsUnmounted(image, expectedBSDName: "disk4s1"), "disk image refused")
+    try expect(!NTFSLocalDevicePolicy.acceptsUnmounted(unmounted, expectedBSDName: "disk5s1"), "bsd mismatch refused")
+    try expect(NTFSLocalDevicePolicy.accepts(mounted, expectedBSDName: "disk4s1", expectedMountPoint: "/Volumes/X"), "existing mounted path unchanged")
 }
 
 func testNTFSLocalMountRunnerUsesInheritedDescriptorAndFSKit() throws {
@@ -1717,6 +1777,41 @@ func testNTFSLocalMountRunnerReportsDriverError() throws {
                                               verifySignature: false)
     try expect(!response.success && response.message.contains("driver probe failure"),
                "A failed driver must report stderr, got \(response.message)")
+}
+
+func runLocalMountRunnerWithDriverScript(stderrLine: String, exitCode: Int32) throws -> NTFSHelperResponse {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ntfs-runner-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let script = folder.appendingPathComponent("driver.sh")
+    try "#!/bin/sh\necho '\(stderrLine)' >&2\nexit \(exitCode)\n".write(to: script, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+    let descriptor = open("/dev/null", O_RDONLY)
+    try expect(descriptor >= 0, "Test descriptor must open")
+    defer { close(descriptor) }
+    return NTFSLocalMountRunner.mount(descriptor: descriptor, executable: script.path,
+                                      mountPoint: folder.path, volumeName: "X",
+                                      verifySignature: false)
+}
+
+func testNTFSLocalMountRunnerFlagsHibernatedDriverExit() throws {
+    let response = try runLocalMountRunnerWithDriverScript(
+        stderrLine: "The disk contains an unclean file system (0, 0). Windows is hibernated", exitCode: 14)
+    try expect(!response.success && response.isHibernated == true,
+               "A driver exiting 14 with a hibernation message must be flagged hibernated, got \(response)")
+}
+
+func testNTFSLocalMountRunnerDoesNotFlagOpenFailureAsHibernated() throws {
+    let response = try runLocalMountRunnerWithDriverScript(
+        stderrLine: "Error opening '/dev/disk4s1': Operation not permitted", exitCode: 14)
+    try expect(!response.success && response.isHibernated != true,
+               "A device-open failure with exit 14 must not be flagged hibernated, got \(response)")
+}
+
+func testNTFSHelperResponseDecodesWithoutHibernationField() throws {
+    let decoded = try NTFSHelperWireFormat.decodeResponse(
+        Data(#"{"success":false,"message":"x","recoveredFromHibernation":false}"#.utf8))
+    try expect(decoded.isHibernated == nil, "An older helper response must decode with isHibernated == nil")
 }
 
 func testNTFSHelperRequestValidatorAcceptsCheckFullDiskAccessWithoutMountPoint() throws {
@@ -2559,43 +2654,85 @@ func testNTFSAutoMountServiceRejectsReusedBSDName() throws {
         "A recovery intent must not claim a different disk that reused its BSD name")
 }
 
-/// When the helper's response says it had to recover from a Windows hibernation state, this
-/// is a successful mount — the volume is still recorded exactly as any other success — but the
-/// service must also surface a distinct, informational alert. Silently discarding a Windows
-/// hibernation/Fast-Startup session with no record of it would surprise a user who later can't
-/// figure out why their Windows session state disappeared.
-func testNTFSAutoMountServiceRecordsInformationalAlertWhenRecoveredFromHibernation() throws {
-    let settingsDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    let volumesDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    let markerDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    let alertsDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    defer {
-        try? FileManager.default.removeItem(at: settingsDirectory)
-        try? FileManager.default.removeItem(at: volumesDirectory)
-        try? FileManager.default.removeItem(at: markerDirectory)
-        try? FileManager.default.removeItem(at: alertsDirectory)
-    }
-    let settingsStore = JSONAppSettingsStore(directory: settingsDirectory)
+/// A read-write mount refused because Windows left the volume hibernated is not a generic
+/// failure: the disk stays available read-only and the user needs to know how to fix it in
+/// Windows. The service must record the dedicated hibernation notice instead of a mount failure.
+func testNTFSAutoMountServiceRecordsHibernationNoticeInsteadOfFailure() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: base) }
+    let settingsStore = JSONAppSettingsStore(directory: base.appendingPathComponent("settings"))
     try settingsStore.save(AppSettings(autoMountNTFSReadWrite: true))
-    let markerPath = markerDirectory.appendingPathComponent("uninstall.sh").path
-    let helperClient = RecordingHelperClient(responseToReturn: NTFSHelperResponse(success: true, recoveredFromHibernation: true))
-    let alertStore = AlertStore(directory: alertsDirectory)
+    let helperClient = RecordingHelperClient(responseToReturn:
+        NTFSHelperResponse(success: false, message: "hibernated", isHibernated: true))
+    let commandRunner = RecordingCommandRunner()
+    let alertStore = AlertStore(directory: base.appendingPathComponent("alerts"))
     let service = NTFSAutoMountService(
         settingsStore: settingsStore,
-        driverInstaller: NTFSDriverInstaller(fuseTMarkerPath: markerPath),
+        driverInstaller: NTFSDriverInstaller(fuseTMarkerPath: base.appendingPathComponent("uninstall.sh").path),
         helperClient: helperClient,
-        mountedVolumesStore: NTFSMountedVolumesStore(directory: volumesDirectory),
-        commandRunner: RecordingCommandRunner(),
+        mountedVolumesStore: NTFSMountedVolumesStore(directory: base.appendingPathComponent("volumes")),
+        commandRunner: commandRunner,
         alertStore: alertStore,
-        logger: AutoVolumeLogger(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        logger: AutoVolumeLogger(directory: base.appendingPathComponent("logs"))
     )
 
     service.handleDiskEligibleForReadWrite(bsdName: "disk4s1", devicePath: "/dev/disk4s1", volumeName: "USB", mountPoint: "/Volumes/USB", filesystemPersonality: "Windows_NTFS", mountedFileSystemName: "ntfs")
 
     let alerts = try alertStore.load()
-    let hibernationAlert = alerts.first { $0.messageKey == L10nKey.alertNTFSHibernationRecovered.rawValue }
-    try expect(hibernationAlert != nil, "Expected an informational hibernation-recovered alert; got \(alerts)")
-    try expect(hibernationAlert?.volumeName == "USB", "Hibernation-recovered alert should name the affected volume")
+    let notice = alerts.first { $0.messageKey == L10nKey.alertNTFSHibernatedReadOnly.rawValue }
+    try expect(notice != nil, "Expected a hibernated read-only notice; got \(alerts)")
+    try expect(notice?.messageArgs == ["USB"], "Hibernation notice should carry only the volume name, got \(String(describing: notice?.messageArgs))")
+    try expect(!alerts.contains { $0.messageKey == L10nKey.alertNTFSMountFailed.rawValue },
+               "A hibernated volume must not also record a generic mount failure; got \(alerts)")
+    try expect(commandRunner.plans.contains { $0.executable == "/usr/sbin/diskutil" && $0.arguments == ["mount", "disk4s1"] },
+               "The native read-only mount must still be restored, got \(commandRunner.plans)")
+}
+
+func testNTFSAutoMountServiceLocalPathRecordsHibernationNotice() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: base) }
+    try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+    let daemon = base.appendingPathComponent("helper.plist")
+    let stamp = base.appendingPathComponent("installed-build")
+    try Data().write(to: daemon)
+    let bundled = NTFSBundledInstallerPaths()
+    try bundled.bundleBuild.write(to: stamp, atomically: true, encoding: .utf8)
+    let settings = JSONAppSettingsStore(directory: base.appendingPathComponent("settings"))
+    try settings.save(AppSettings(autoMountNTFSReadWrite: true))
+    let commands = RecordingCommandRunner()
+    let alertStore = AlertStore(directory: base.appendingPathComponent("alerts"))
+    var released = false
+    let service = NTFSAutoMountService(
+        settingsStore: settings,
+        driverInstaller: NTFSDriverInstaller(fuseTMarkerPath: base.appendingPathComponent("fuse-t").path,
+            versionStampPath: stamp.path, daemonPlistPath: daemon.path),
+        helperClient: RecordingLocalDescriptorClient(),
+        mountedVolumesStore: NTFSMountedVolumesStore(directory: base.appendingPathComponent("volumes")),
+        commandRunner: commands,
+        alertStore: alertStore,
+        bundledInstallerPaths: bundled,
+        logger: AutoVolumeLogger(directory: base.appendingPathComponent("logs")),
+        useLocalFSKit: true,
+        localMountRunner: { _, _, _, _ in
+            NTFSHelperResponse(success: false, message: "Local NTFS driver exited with status 14",
+                isHibernated: true)
+        },
+        claimLocalDisk: { _, _ in true },
+        releaseLocalDisk: { _ in released = true },
+        diskIdentity: { _ in 42 })
+    service.handleDiskEligibleForReadWrite(bsdName: "disk4s1", devicePath: "/dev/disk4s1",
+        volumeName: "Clean", mountPoint: "/Volumes/Clean",
+        filesystemPersonality: "Windows_NTFS", mountedFileSystemName: "ntfs")
+
+    let alerts = try alertStore.load()
+    let notice = alerts.first { $0.messageKey == L10nKey.alertNTFSHibernatedReadOnly.rawValue }
+    try expect(notice != nil, "Expected a hibernated read-only notice on the local path; got \(alerts)")
+    try expect(notice?.messageArgs == ["Clean"], "Hibernation notice should carry only the volume name, got \(String(describing: notice?.messageArgs))")
+    try expect(!alerts.contains { $0.messageKey == L10nKey.alertNTFSMountFailed.rawValue },
+               "A hibernated volume must not also record a generic mount failure; got \(alerts)")
+    try expect(released, "A hibernated failure must still release the local claim")
+    try expect(commands.plans.contains { $0.arguments == ["mount", "disk4s1"] },
+               "The native read-only mount must still be restored, got \(commands.plans)")
 }
 
 func testNTFSAutoMountServiceDoesNotRecordVolumeWhenHelperMountFails() throws {
@@ -2799,7 +2936,11 @@ struct FakeMountStateProvider: MountStateProvider {
 
 final class RecordingCommandRunner: CommandRunner {
     var plans: [CommandPlan] = []
+    /// Runs as each plan executes, to observe state at that exact moment.
+    var onRun: ((CommandPlan) -> Void)?
     let result: CommandResult
+    /// Returned in order before falling back to `result`.
+    var queuedResults: [CommandResult] = []
 
     init(result: CommandResult = CommandResult(exitCode: 0, stdout: "", stderr: "")) {
         self.result = result
@@ -2807,7 +2948,8 @@ final class RecordingCommandRunner: CommandRunner {
 
     func run(_ plan: CommandPlan) throws -> CommandResult {
         plans.append(plan)
-        return result
+        onRun?(plan)
+        return queuedResults.isEmpty ? result : queuedResults.removeFirst()
     }
 }
 
@@ -2830,8 +2972,13 @@ final class RecordingLocalDescriptorClient: NTFSHelperClientProtocol {
     var handedOffDescriptor: Int32 = -1
     var failFirstConnection = false
     var prepareAttempts = 0
+    var sent: [NTFSHelperRequest] = []
+    /// Runs as each request is sent, to observe state at that exact moment.
+    var onSend: ((NTFSHelperRequest) -> Void)?
     func send(_ request: NTFSHelperRequest) -> NTFSHelperResponse {
-        NTFSHelperResponse(success: false, message: "unexpected helper request")
+        sent.append(request)
+        onSend?(request)
+        return NTFSHelperResponse(success: false, message: "unexpected helper request")
     }
     func prepareLocalMount(_ request: NTFSHelperRequest) -> (NTFSHelperResponse, Int32?) {
         prepareAttempts += 1
@@ -3184,7 +3331,2026 @@ func testNTFSDescriptorTransferClosesBothFDsOnMultipleFDFrame() throws {
                "rejected descriptors remained open")
 }
 
+// Sparkle's modal alerts ("You're up to date", errors) open at normal level. The settings and editor
+// windows are floating, so they covered the alert's buttons while the app-modal loop blocked every
+// other click: the whole app looked frozen. The guard drops floating windows below the alert for
+// its lifetime and puts them back afterwards.
+private final class FakeLevelledWindow: LevelAdjustableWindow {
+    var level: Int
+    init(level: Int) { self.level = level }
+}
+
+private let fakeNormalLevel = 0
+private let fakeFloatingLevel = 3
+private let fakeStatusBarLevel = 25
+
+func testModalAlertGuardLowersFloatingWindowsToNormal() throws {
+    let settings = FakeLevelledWindow(level: fakeFloatingLevel)
+    let levelGuard = ModalAlertWindowLevelGuard<FakeLevelledWindow>(floating: fakeFloatingLevel, normal: fakeNormalLevel)
+
+    levelGuard.lowerFloatingWindows(in: [settings])
+
+    try expect(settings.level == fakeNormalLevel, "A floating window must drop to normal so it cannot cover a modal alert, got \(settings.level)")
+}
+
+func testModalAlertGuardRestoresFloatingLevelAfterAlert() throws {
+    let settings = FakeLevelledWindow(level: fakeFloatingLevel)
+    let levelGuard = ModalAlertWindowLevelGuard<FakeLevelledWindow>(floating: fakeFloatingLevel, normal: fakeNormalLevel)
+
+    levelGuard.lowerFloatingWindows(in: [settings])
+    levelGuard.restore()
+
+    try expect(settings.level == fakeFloatingLevel, "The window must float again once the alert is dismissed, got \(settings.level)")
+}
+
+func testModalAlertGuardLeavesNonFloatingWindowsUntouched() throws {
+    // NSApp.windows also holds the status-item window; dropping it would break the menu bar icon.
+    let statusItem = FakeLevelledWindow(level: fakeStatusBarLevel)
+    let levelGuard = ModalAlertWindowLevelGuard<FakeLevelledWindow>(floating: fakeFloatingLevel, normal: fakeNormalLevel)
+
+    levelGuard.lowerFloatingWindows(in: [statusItem])
+    levelGuard.restore()
+
+    try expect(statusItem.level == fakeStatusBarLevel, "Non-floating windows must keep their level, got \(statusItem.level)")
+}
+
+func testModalAlertGuardRestoreIsOneShot() throws {
+    // A stale record must not re-float a window that was changed after the alert closed.
+    let settings = FakeLevelledWindow(level: fakeFloatingLevel)
+    let levelGuard = ModalAlertWindowLevelGuard<FakeLevelledWindow>(floating: fakeFloatingLevel, normal: fakeNormalLevel)
+
+    levelGuard.lowerFloatingWindows(in: [settings])
+    levelGuard.restore()
+    settings.level = fakeNormalLevel
+    levelGuard.restore()
+
+    try expect(settings.level == fakeNormalLevel, "restore() must only apply once per lowering, got \(settings.level)")
+}
+
+func testModalAlertGuardDoesNotRetainClosedWindows() throws {
+    let levelGuard = ModalAlertWindowLevelGuard<FakeLevelledWindow>(floating: fakeFloatingLevel, normal: fakeNormalLevel)
+    weak var released: FakeLevelledWindow?
+    do {
+        let settings = FakeLevelledWindow(level: fakeFloatingLevel)
+        released = settings
+        levelGuard.lowerFloatingWindows(in: [settings])
+    }
+
+    try expect(released == nil, "The guard must not keep a window alive that was closed during the alert")
+    levelGuard.restore()
+}
+
+// After a screen wake macOS re-mounted disk4s1 natively ("NTFSTest 1", read-only) while our
+// read-write local mount was still alive at /Volumes/NTFSTest. The Agent noticed but left the
+// native copy mounted, so Finder showed the same partition twice.
+private func makeServiceWithLiveLocalMount(base: URL, commandRunner: RecordingCommandRunner,
+                                           helper: RecordingLocalDescriptorClient,
+                                           approvalState: NTFSMountApprovalState? = nil) throws -> NTFSAutoMountService {
+    try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+    let settings = JSONAppSettingsStore(directory: base.appendingPathComponent("settings"))
+    try settings.save(AppSettings(autoMountNTFSReadWrite: true))
+    let volumes = NTFSMountedVolumesStore(directory: base.appendingPathComponent("volumes"))
+    try volumes.add(NTFSVolume(bsdName: "disk4s1", volumeName: "NTFSTest", devicePath: "/dev/disk4s1",
+        mountPoint: "/Volumes/NTFSTest", mountedAt: Date(), backend: .macFUSELocal,
+        mountSource: "/dev/disk7s1", mediaRegistryID: 42))
+    return NTFSAutoMountService(
+        settingsStore: settings, helperClient: helper, mountedVolumesStore: volumes,
+        commandRunner: commandRunner,
+        alertStore: AlertStore(directory: base.appendingPathComponent("alerts")),
+        logger: AutoVolumeLogger(directory: base.appendingPathComponent("logs")),
+        localFSKitAvailability: { true },
+        diskIdentity: { _ in 42 },
+        isLiveReadWriteMount: { $0.mountPoint == "/Volumes/NTFSTest" },
+        approvalState: approvalState)
+}
+
+func testNTFSAutoMountServiceUnmountsNativeDuplicateOfLiveLocalMount() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: base) }
+    let commandRunner = RecordingCommandRunner()
+    let helper = RecordingLocalDescriptorClient()
+    let service = try makeServiceWithLiveLocalMount(base: base, commandRunner: commandRunner, helper: helper)
+
+    service.handleDiskEligibleForReadWrite(bsdName: "disk4s1", devicePath: "/dev/disk4s1",
+        volumeName: "NTFSTest", mountPoint: "/Volumes/NTFSTest 1",
+        filesystemPersonality: "ntfs", mountedFileSystemName: "ntfs")
+
+    let unmounts = commandRunner.plans.map { [$0.executable] + $0.arguments }
+    try expect(unmounts == [["/usr/sbin/diskutil", "unmount", "/Volumes/NTFSTest 1"]],
+        "The native read-only duplicate must be unmounted by its own path; got \(unmounts)")
+    try expect(helper.prepareAttempts == 0, "A second read-write mount must not be started")
+}
+
+func testNTFSAutoMountServiceNeverUnmountsItsOwnLocalMountAsDuplicate() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: base) }
+    let commandRunner = RecordingCommandRunner()
+    let helper = RecordingLocalDescriptorClient()
+    let service = try makeServiceWithLiveLocalMount(base: base, commandRunner: commandRunner, helper: helper)
+
+    service.handleDiskEligibleForReadWrite(bsdName: "disk4s1", devicePath: "/dev/disk4s1",
+        volumeName: "NTFSTest", mountPoint: "/Volumes/NTFSTest",
+        filesystemPersonality: "ntfs", mountedFileSystemName: "ntfs")
+
+    try expect(commandRunner.plans.isEmpty, "Our own read-write mount point must never be unmounted; got \(commandRunner.plans)")
+}
+
+func testNTFSLiveReadWriteMountsRecognizesBothBackends() throws {
+    let local = NTFSVolume(bsdName: "disk4s1", volumeName: "A", devicePath: "/dev/disk4s1",
+        mountPoint: "/Volumes/A", mountedAt: Date(), backend: .macFUSELocal, mountSource: "/dev/disk7s1", mediaRegistryID: 1)
+    let fuseT = NTFSVolume(bsdName: "disk5s1", volumeName: "B", devicePath: "/dev/disk5s1",
+        mountPoint: "/Volumes/B", mountedAt: Date())
+    let table: [String: (fileSystem: String, source: String, ownerUID: uid_t)] = [
+        "/Volumes/A": ("macfuse", "/dev/disk7s1", getuid()),
+        "/Volumes/B": ("nfs", "fuse-t:/B", 0)]
+    try expect(NTFSLiveReadWriteMounts.isLive(local, mountEntry: { table[$0] }), "live local mount")
+    try expect(NTFSLiveReadWriteMounts.isLive(fuseT, mountEntry: { table[$0] }), "live FUSE-T mount")
+    try expect(!NTFSLiveReadWriteMounts.isLive(local, mountEntry: { _ in ("msdos", "/dev/disk4s1", getuid()) }), "native mount is not ours")
+    try expect(!NTFSLiveReadWriteMounts.isLive(local, mountEntry: { _ in ("macfuse", "/dev/disk9s1", getuid()) }), "other source is not ours")
+    try expect(!NTFSLiveReadWriteMounts.isLive(fuseT, mountEntry: { _ in nil }), "unmounted is not live")
+}
+
+// The 1.0.28 duplicate fallback only covered the local backend. The same native read-only
+// re-mount can appear next to a live FUSE-T mount, so the fallback must cover it too.
+func testNTFSAutoMountServiceUnmountsNativeDuplicateOfLiveFUSETMount() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: base) }
+    try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+    let settings = JSONAppSettingsStore(directory: base.appendingPathComponent("settings"))
+    try settings.save(AppSettings(autoMountNTFSReadWrite: true))
+    let volumes = NTFSMountedVolumesStore(directory: base.appendingPathComponent("volumes"))
+    try volumes.add(NTFSVolume(bsdName: "disk5s1", volumeName: "NTFSTest", devicePath: "/dev/disk5s1",
+        mountPoint: "/Volumes/NTFSTest", mountedAt: Date(), backend: .fuseT))
+    let commandRunner = RecordingCommandRunner()
+    let helper = RecordingHelperClient()
+    let service = NTFSAutoMountService(
+        settingsStore: settings, helperClient: helper, mountedVolumesStore: volumes,
+        commandRunner: commandRunner,
+        alertStore: AlertStore(directory: base.appendingPathComponent("alerts")),
+        logger: AutoVolumeLogger(directory: base.appendingPathComponent("logs")),
+        localFSKitAvailability: { false },
+        isLiveReadWriteMount: { $0.mountPoint == "/Volumes/NTFSTest" })
+
+    service.handleDiskEligibleForReadWrite(bsdName: "disk5s1", devicePath: "/dev/disk5s1",
+        volumeName: "NTFSTest", mountPoint: "/Volumes/NTFSTest 1",
+        filesystemPersonality: "ntfs", mountedFileSystemName: "ntfs")
+
+    let unmounts = commandRunner.plans.map { [$0.executable] + $0.arguments }
+    try expect(unmounts == [["/usr/sbin/diskutil", "unmount", "/Volumes/NTFSTest 1"]],
+        "The native read-only duplicate must be unmounted by its own path; got \(unmounts)")
+    try expect(!helper.sentRequests.contains { $0.action == .mount },
+        "A second read-write FUSE-T mount must not be started; got \(helper.sentRequests)")
+}
+
+func testNTFSDiskClassifierRecognizesBothOfOurBackends() throws {
+    try expect(NTFSDiskClassifier.isOwnedByOurDriver(mountedFileSystemName: "macfuse-local"), "local FSKit disk is ours")
+    try expect(NTFSDiskClassifier.isOwnedByOurDriver(mountedFileSystemName: "MacFUSE"), "case-insensitive")
+    try expect(NTFSDiskClassifier.isOwnedByOurDriver(mountedFileSystemName: "fusefs_ntfs"), "FUSE-T disk is ours")
+    try expect(!NTFSDiskClassifier.isOwnedByOurDriver(mountedFileSystemName: "ntfs"), "native NTFS is not ours")
+    try expect(!NTFSDiskClassifier.isOwnedByOurDriver(mountedFileSystemName: nil), "unknown kind is not ours")
+}
+
+func testNTFSMountPointChooserSanitizesAndAvoidsCollisions() throws {
+    try expect(NTFSMountPointChooser.mountPoint(volumeName: "NTFSTest", bsdName: "disk4s1", isTaken: { _ in false }) == "/Volumes/NTFSTest", "plain name")
+    try expect(NTFSMountPointChooser.mountPoint(volumeName: "NTFSTest", bsdName: "disk4s1",
+        isTaken: { $0 == "/Volumes/NTFSTest" }) == "/Volumes/NTFSTest 1", "collision gets a suffix")
+    try expect(NTFSMountPointChooser.mountPoint(volumeName: "../etc", bsdName: "disk4s1", isTaken: { _ in false }) == "/Volumes/_etc", "no traversal")
+    try expect(NTFSMountPointChooser.mountPoint(volumeName: "a/b:c", bsdName: "disk4s1", isTaken: { _ in false }) == "/Volumes/a_b_c", "no separators")
+    try expect(NTFSMountPointChooser.mountPoint(volumeName: "  ", bsdName: "disk4s1", isTaken: { _ in false }) == "/Volumes/disk4s1", "empty falls back to bsd name")
+    try expect(NTFSMountPointChooser.mountPoint(volumeName: "X", bsdName: "disk4s1", isTaken: { _ in true }) == "/Volumes/X disk4s1", "bounded search")
+}
+
+func testNTFSBusyProcessesParsesLsofFieldOutput() throws {
+    let parsed = NTFSBusyProcesses.parseLsofFields("p412\ncFinder\nf12\np791\ncCleanMyMac\np412\ncFinder\n")
+    try expect(parsed == [NTFSBusyProcess(pid: 412, name: "Finder"), NTFSBusyProcess(pid: 791, name: "CleanMyMac")], "dedups by pid in first-seen order")
+    try expect(NTFSBusyProcesses.parseLsofFields("").isEmpty, "empty output")
+    let junk = NTFSBusyProcesses.parseLsofFields("pabc\ncGhost\np5\nfcwd\nn/Volumes/X\ncTool\n")
+    try expect(junk == [NTFSBusyProcess(pid: 5, name: "Tool")], "bad pid ignored with its command; other fields ignored")
+    let invalidPids = NTFSBusyProcesses.parseLsofFields("p-1\ncNeg\np0\ncZero\np3\ncOk\n")
+    try expect(invalidPids == [NTFSBusyProcess(pid: 3, name: "Ok")], "non-positive pids ignored")
+    let crlf = NTFSBusyProcesses.parseLsofFields("p7\r\ncFinder\r\np8\r\ncTool\r\n")
+    try expect(crlf == [NTFSBusyProcess(pid: 7, name: "Finder"), NTFSBusyProcess(pid: 8, name: "Tool")], "CRLF line endings")
+    let noName = NTFSBusyProcesses.parseLsofFields("p9\np10\ncNamed\n")
+    try expect(noName == [NTFSBusyProcess(pid: 9, name: ""), NTFSBusyProcess(pid: 10, name: "Named")], "missing command keeps pid with empty name")
+}
+
+func testNTFSBusyProcessFilterHidesSpotlightAndFSEvents() throws {
+    let names = ["mds", "mds_stores", "mdworker_shared", "fseventsd", "Spotlight", "Finder"]
+    let input = names.enumerated().map { NTFSBusyProcess(pid: Int32($0.offset + 1), name: $0.element) }
+    try expect(NTFSBusyProcesses.userVisible(input) == [NTFSBusyProcess(pid: 6, name: "Finder")], "only Finder remains")
+    let truncated = [NTFSBusyProcess(pid: 1, name: "mds_store"), NTFSBusyProcess(pid: 2, name: "Finder")]
+    try expect(NTFSBusyProcesses.userVisible(truncated) == [NTFSBusyProcess(pid: 2, name: "Finder")], "lsof-truncated mds_store hidden")
+    let lookalikes = ["mdsx", "my_mds", "fseventsd2", "Spotlighter", "xmdworker"].map { NTFSBusyProcess(pid: 1, name: $0) }
+    try expect(NTFSBusyProcesses.userVisible(lookalikes) == lookalikes, "exact match except mdworker prefix")
+}
+
+func testNTFSBusyProcessesDisplayLinesFoldsOverflow() throws {
+    let procs = (0..<10).map { NTFSBusyProcess(pid: Int32(412 + $0), name: $0 == 0 ? "Finder" : "App\($0)") }
+    let result = NTFSBusyProcesses.displayLines(procs, limit: 8)
+    try expect(result.lines.count == 8, "limited to 8 lines")
+    try expect(result.hiddenCount == 2, "two folded")
+    try expect(result.lines.first == "Finder (412)", "first line format")
+    for limit in [0, -3] {
+        let none = NTFSBusyProcesses.displayLines(procs, limit: limit)
+        try expect(none.lines.isEmpty && none.hiddenCount == 10, "limit \(limit) hides everything")
+    }
+    let all = NTFSBusyProcesses.displayLines(Array(procs.prefix(3)))
+    try expect(all.lines.count == 3 && all.hiddenCount == 0, "no overflow")
+}
+
+func testGracefulUnmountPlanNeverForces() throws {
+    let plan = NTFSMountPlanner(ntfs3gPath: "/x").gracefulUnmountPlan(mountPoint: "/Volumes/X")
+    try expect(plan.executable == "/usr/sbin/diskutil" && plan.arguments == ["unmount", "/Volumes/X"], "plain diskutil unmount")
+    try expect(!plan.arguments.contains("-f") && !plan.arguments.contains("force"), "never forced")
+}
+
+func testOpenFilesPlanUsesFieldOutput() throws {
+    let plan = NTFSMountPlanner(ntfs3gPath: "/x").openFilesPlan(mountPoint: "/Volumes/X")
+    try expect(plan.executable == "/usr/sbin/lsof", "lsof executable")
+    try expect(plan.arguments == ["-w", "-b", "+c", "0", "-F", "pc", "/Volumes/X"], "lsof field output")
+}
+
+func testHelperValidatorChecksQuitActions() throws {
+    try expect(NTFSHelperRequestValidator.validate(NTFSHelperRequest(action: .listOpenFiles, mountPoint: "/tmp/x")) != nil, "listOpenFiles outside /Volumes rejected")
+    try expect(NTFSHelperRequestValidator.validate(NTFSHelperRequest(action: .unmountGraceful, mountPoint: "/tmp/x")) != nil, "unmountGraceful outside /Volumes rejected")
+    try expect(NTFSHelperRequestValidator.validate(NTFSHelperRequest(action: .unmountGraceful, mountPoint: "/Volumes/X", mountSource: "/dev/disk7")) != nil, "whole-disk source rejected")
+    try expect(NTFSHelperRequestValidator.validate(NTFSHelperRequest(action: .listOpenFiles, mountPoint: "/Volumes/X", mountSource: "/dev/disk7s1\n")) != nil, "trailing newline source rejected")
+    try expect(NTFSHelperRequestValidator.validate(NTFSHelperRequest(action: .unmountGraceful, mountPoint: "/Volumes/X", mountSource: "/dev/disk7s1")) == nil, "local source accepted")
+    try expect(NTFSHelperRequestValidator.validate(NTFSHelperRequest(action: .listOpenFiles, mountPoint: "/Volumes/X")) == nil, "FUSE-T request without source accepted")
+}
+
+func testListOpenFilesResponseNeverReportsUnconfirmedIdle() throws {
+    let busy = NTFSHelperResponse.listOpenFiles(from: CommandResult(exitCode: 0, stdout: "p412\ncFinder\nf12\np88\ncmds_stores\n", stderr: ""))
+    try expect(busy.success && busy.busyProcesses == [NTFSBusyProcess(pid: 412, name: "Finder"), NTFSBusyProcess(pid: 88, name: "mds_stores")], "exit 0 returns the raw unfiltered list")
+    let idle = NTFSHelperResponse.listOpenFiles(from: CommandResult(exitCode: 1, stdout: "", stderr: ""))
+    try expect(idle.success && idle.busyProcesses == [], "exit 1 with no output means nothing open")
+    let statusError = NTFSHelperResponse.listOpenFiles(from: CommandResult(exitCode: 1, stdout: "", stderr: "lsof: status error on /Volumes/X: Resource temporarily unavailable\n"))
+    try expect(!statusError.success && statusError.busyProcesses == nil, "exit 1 with an error is not idle")
+    try expect(statusError.message.contains("status error"), "error text kept in message")
+    let timedOut = NTFSHelperResponse.listOpenFiles(from: CommandResult(exitCode: ProcessCommandRunner.timedOutExitCode, stdout: "p412\ncFinder\n", stderr: "lsof timed out after 4 seconds"))
+    try expect(!timedOut.success, "timeout is not confirmed")
+    let emptySuccess = NTFSHelperResponse.listOpenFiles(from: CommandResult(exitCode: 0, stdout: "", stderr: ""))
+    try expect(!emptySuccess.success, "exit 0 without any process is unconfirmed (undecodable output)")
+    let otherExit = NTFSHelperResponse.listOpenFiles(from: CommandResult(exitCode: 2, stdout: "", stderr: ""))
+    try expect(!otherExit.success, "other exit codes are not confirmed")
+    let busyOnExitOne = NTFSHelperResponse.listOpenFiles(from: CommandResult(exitCode: 1, stdout: "p412\ncFinder\n", stderr: ""))
+    try expect(!busyOnExitOne.success, "exit 1 with output is not idle")
+}
+
+/// One-shot local Unix-socket server standing in for the root helper: accepts a
+/// single client, reads its request line, writes `chunks` (pausing between them), closes.
+func runFakeHelperServer(path: String, chunks: [Data]) throws -> Thread {
+    unlink(path)
+    let server = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard server >= 0 else { throw ManualTestFailure.failed("socket failed") }
+    var address = sockaddr_un()
+    address.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = Array(path.utf8CString)
+    guard pathBytes.count <= MemoryLayout.size(ofValue: address.sun_path) else { throw ManualTestFailure.failed("socket path too long") }
+    withUnsafeMutableBytes(of: &address.sun_path) { raw in
+        let target = raw.bindMemory(to: CChar.self)
+        for index in pathBytes.indices { target[index] = pathBytes[index] }
+    }
+    let bound = withUnsafePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(server, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    guard bound == 0, listen(server, 1) == 0 else { close(server); throw ManualTestFailure.failed("bind/listen failed") }
+    let thread = Thread {
+        defer { close(server); unlink(path) }
+        let client = accept(server, nil, nil)
+        guard client >= 0 else { return }
+        defer { close(client) }
+        var one: Int32 = 1
+        setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var byte: UInt8 = 0
+        while read(client, &byte, 1) == 1, byte != 0x0A {}
+        for (index, chunk) in chunks.enumerated() {
+            if index > 0 { usleep(50_000) }
+            var offset = 0
+            while offset < chunk.count {
+                let written = chunk.withUnsafeBytes { write(client, $0.baseAddress! + offset, chunk.count - offset) }
+                guard written > 0 else { return }
+                offset += written
+            }
+        }
+    }
+    thread.start()
+    return thread
+}
+
+func testHelperClientDecodesReplyLargerThanOneRead() throws {
+    let path = "/tmp/avt-\(getpid())-large.sock"
+    let processes = (1...400).map { NTFSBusyProcess(pid: Int32($0), name: "SomeLongProcessName\($0)") }
+    let encoded = try NTFSHelperWireFormat.encode(NTFSHelperResponse(success: true, busyProcesses: processes))
+    try expect(encoded.count > 8192, "reply is larger than the old 4096-byte single read")
+    let middle = encoded.count / 2
+    _ = try runFakeHelperServer(path: path, chunks: [encoded.prefix(3000), encoded[3000..<middle], encoded[middle...]])
+    let response = NTFSHelperClient(socketPath: path).send(NTFSHelperRequest(action: .listOpenFiles, mountPoint: "/Volumes/X"))
+    try expect(response.success, "large reply decoded: \(response.message)")
+    try expect(response.busyProcesses == processes, "every busy process survives")
+}
+
+func testHelperClientRejectsOversizedReply() throws {
+    let path = "/tmp/avt-\(getpid())-huge.sock"
+    let huge = Data(repeating: UInt8(ascii: "a"), count: 1_048_576 + 10)
+    _ = try runFakeHelperServer(path: path, chunks: [huge])
+    let response = NTFSHelperClient(socketPath: path).send(NTFSHelperRequest(action: .listOpenFiles, mountPoint: "/Volumes/X"))
+    try expect(!response.success && response.busyProcesses == nil, "reply over 1 MiB is a failed response")
+}
+
+func testHelperResponseBusyProcessesRoundTripAndDecodesWithoutField() throws {
+    let response = NTFSHelperResponse(success: true, busyProcesses: [NTFSBusyProcess(pid: 7, name: "Finder")])
+    let decoded = try NTFSHelperWireFormat.decodeResponse(NTFSHelperWireFormat.encode(response))
+    try expect(decoded == response, "round trip")
+    let legacy = try NTFSHelperWireFormat.decodeResponse(Data(#"{"success":true,"message":"","recoveredFromHibernation":false}"#.utf8))
+    try expect(legacy.busyProcesses == nil, "older helper responses still decode")
+}
+
+func readyState() -> NTFSMountApprovalState {
+    let state = NTFSMountApprovalState()
+    state.setInterceptionReady(true)
+    return state
+}
+
+func ntfsInput(_ bsd: String = "disk4s1", media: UInt64? = 42) -> NTFSMountApprovalInput {
+    NTFSMountApprovalInput(bsdName: bsd, volumeKind: "ntfs", mediaRegistryID: media, isEligibleDevice: true)
+}
+
+func testApprovalDissentsAndSchedulesEligibleNTFS() throws {
+    let state = readyState()
+    try expect(state.decide(ntfsInput()) == .dissent(scheduleMount: true), "eligible NTFS is refused and scheduled")
+}
+
+func testApprovalDoesNotScheduleTwiceWhilePending() throws {
+    let state = readyState()
+    _ = state.decide(ntfsInput())
+    try expect(state.decide(ntfsInput()) == .dissent(scheduleMount: false), "pending disk is not scheduled twice")
+    state.finishMountAttempt(bsdName: "disk4s1")
+    try expect(state.decide(ntfsInput()) == .dissent(scheduleMount: true), "finished attempt can be scheduled again")
+}
+
+func testApprovalAllowOnceApprovesExactlyOnce() throws {
+    let state = readyState()
+    state.allowOnce(bsdName: "disk4s1", mediaRegistryID: 42)
+    try expect(state.decide(ntfsInput()) == .approve, "allow-once approves the first mount")
+    try expect(state.decide(ntfsInput()) == .dissent(scheduleMount: true), "allow-once is consumed")
+}
+
+func testApprovalAllowOnceRequiresSameMedia() throws {
+    let state = readyState()
+    state.allowOnce(bsdName: "disk4s1", mediaRegistryID: 7)
+    try expect(state.decide(ntfsInput(media: 42)) != .approve, "allow-once for other media must not approve")
+    try expect(state.decide(ntfsInput(media: 7)) == .approve, "mismatched media keeps the entry for its own media")
+}
+
+func testApprovalAllowOnceExpires() throws {
+    let state = readyState()
+    let t0 = Date(timeIntervalSince1970: 1_000_000)
+    state.allowOnce(bsdName: "disk4s1", mediaRegistryID: 42, now: t0)
+    try expect(state.decide(ntfsInput(), now: t0.addingTimeInterval(61)) != .approve, "expired allow-once must not approve")
+}
+
+func testApprovalDiskDisappearedClearsAllowOnce() throws {
+    let state = readyState()
+    state.allowOnce(bsdName: "disk4s1", mediaRegistryID: 42)
+    state.diskDisappeared(bsdName: "disk4s1")
+    try expect(state.decide(ntfsInput()) != .approve, "disappearance clears allow-once")
+
+    let pending = readyState()
+    _ = pending.decide(ntfsInput())
+    pending.diskDisappeared(bsdName: "disk4s1")
+    try expect(pending.decide(ntfsInput()) == .dissent(scheduleMount: true), "disappearance clears pending")
+
+    let failed = readyState()
+    failed.markFailed("disk4s1")
+    failed.diskDisappeared(bsdName: "disk4s1")
+    try expect(failed.decide(ntfsInput()) == .dissent(scheduleMount: true), "disappearance clears failed")
+
+    let exiting = readyState()
+    exiting.setExiting("disk4s1", true)
+    exiting.diskDisappeared(bsdName: "disk4s1")
+    try expect(!exiting.isExiting("disk4s1"), "disappearance clears exiting")
+}
+
+func testApprovalApprovesOurOwnDriverDisk() throws {
+    let state = readyState()
+    let input = NTFSMountApprovalInput(bsdName: "disk4s1", volumeKind: "macfuse-local", mediaRegistryID: 42, isEligibleDevice: true)
+    try expect(state.decide(input) == .approve, "our own driver's mount is approved")
+    let fuseT = NTFSMountApprovalInput(bsdName: "disk4s1", volumeKind: "fusefs_ntfs", mediaRegistryID: 42, isEligibleDevice: true)
+    try expect(readyState().decide(fuseT) == .approve, "our FUSE-T mount is approved even though its kind contains ntfs")
+    let active = readyState()
+    active.setReadWriteActive(["disk4s1"])
+    try expect(active.decide(input) == .approve, "our own driver's mount is approved even while read-write active")
+}
+
+func testApprovalDissentsWithoutMountWhenReadWriteActive() throws {
+    let state = readyState()
+    state.setReadWriteActive(["disk4s1"])
+    try expect(state.decide(ntfsInput()) == .dissent(scheduleMount: false), "read-write active disk is refused without a new mount")
+    let inactive = readyState()
+    inactive.setReadWriteActive(["disk4s1"])
+    inactive.setSessionActive(false)
+    try expect(inactive.decide(ntfsInput()) == .dissent(scheduleMount: false), "read-write active wins over an inactive session")
+    let allowed = readyState()
+    allowed.setReadWriteActive(["disk4s1"])
+    allowed.allowOnce(bsdName: "disk4s1", mediaRegistryID: 42)
+    try expect(allowed.decide(ntfsInput()) == .approve, "allow-once wins over read-write active")
+}
+
+func testApprovalApprovesWhenSessionInactiveQuittingOrExiting() throws {
+    let inactive = readyState()
+    inactive.setSessionActive(false)
+    try expect(inactive.decide(ntfsInput()) == .approve, "inactive session approves")
+    let quitting = readyState()
+    quitting.setQuitting(true)
+    try expect(quitting.decide(ntfsInput()) == .approve, "quitting approves")
+    let exiting = readyState()
+    exiting.setExiting("disk4s1", true)
+    try expect(exiting.isExiting("disk4s1"), "exiting is recorded")
+    try expect(exiting.decide(ntfsInput()) == .approve, "exiting disk approves")
+    exiting.setExiting("disk4s1", false)
+    try expect(!exiting.isExiting("disk4s1"), "exiting can be cleared")
+    try expect(exiting.decide(ntfsInput()) == .dissent(scheduleMount: true), "cleared exiting disk is intercepted again")
+}
+
+func testApprovalApprovesWhenNotReadyNonNTFSUnsafeOrFailed() throws {
+    try expect(NTFSMountApprovalState().decide(ntfsInput()) == .approve, "not ready approves")
+    let msdos = NTFSMountApprovalInput(bsdName: "disk4s1", volumeKind: "msdos", mediaRegistryID: 42, isEligibleDevice: true)
+    try expect(readyState().decide(msdos) == .approve, "non-NTFS approves")
+    let unknown = NTFSMountApprovalInput(bsdName: "disk4s1", volumeKind: nil, mediaRegistryID: 42, isEligibleDevice: true)
+    try expect(readyState().decide(unknown) == .approve, "unknown kind approves")
+    let unsafe = NTFSMountApprovalInput(bsdName: "disk4s1", volumeKind: "ntfs", mediaRegistryID: 42, isEligibleDevice: false)
+    try expect(readyState().decide(unsafe) == .approve, "ineligible device approves")
+    let failed = readyState()
+    failed.markFailed("disk4s1")
+    try expect(failed.decide(ntfsInput()) == .approve, "failed disk approves")
+}
+
+// Task A9: the Agent dissented the system mount, so the service mounts a disk the system never mounted.
+private struct InterceptionFixture {
+    let base: URL
+    let volumes: NTFSMountedVolumesStore
+    let alerts: AlertStore
+    let helper = RecordingLocalDescriptorClient()
+    let commandRunner = RecordingCommandRunner()
+    let state = readyState()
+}
+
+private func makeInterceptionFixture() throws -> InterceptionFixture {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+    return InterceptionFixture(base: base,
+        volumes: NTFSMountedVolumesStore(directory: base.appendingPathComponent("volumes")),
+        alerts: AlertStore(directory: base.appendingPathComponent("alerts")))
+}
+
+private func makeInterceptionService(_ fixture: InterceptionFixture,
+                                     settingOn: Bool = true,
+                                     helperInstalled: Bool = true,
+                                     fsKitAvailable: Bool = true,
+                                     diskIdentity: @escaping (String) -> UInt64? = { _ in 42 },
+                                     releaseLocalDisk: @escaping (String) -> Void = { _ in },
+                                     isAppSessionActive: @escaping () -> Bool = { true },
+                                     runner: @escaping (Int32, String, String, String) -> NTFSHelperResponse = { _, _, _, _ in
+                                         NTFSHelperResponse(success: false, message: "unexpected driver launch")
+                                     }) throws -> NTFSAutoMountService {
+    let base = fixture.base
+    let daemon = base.appendingPathComponent("helper.plist")
+    let stamp = base.appendingPathComponent("installed-build")
+    try Data().write(to: daemon)
+    let bundled = NTFSBundledInstallerPaths()
+    if helperInstalled {
+        try bundled.bundleBuild.write(to: stamp, atomically: true, encoding: .utf8)
+    }
+    let settings = JSONAppSettingsStore(directory: base.appendingPathComponent("settings"))
+    try settings.save(AppSettings(autoMountNTFSReadWrite: settingOn))
+    return NTFSAutoMountService(
+        settingsStore: settings,
+        driverInstaller: NTFSDriverInstaller(fuseTMarkerPath: base.appendingPathComponent("fuse-t").path,
+            versionStampPath: stamp.path, daemonPlistPath: daemon.path),
+        helperClient: fixture.helper, mountedVolumesStore: fixture.volumes,
+        commandRunner: fixture.commandRunner, alertStore: fixture.alerts,
+        bundledInstallerPaths: bundled,
+        logger: AutoVolumeLogger(directory: base.appendingPathComponent("logs")),
+        localFSKitAvailability: { fsKitAvailable },
+        localMountRunner: runner,
+        releaseLocalDisk: releaseLocalDisk,
+        diskIdentity: diskIdentity,
+        isLiveReadWriteMount: { _ in false },
+        approvalState: fixture.state,
+        isPathTaken: { _ in false },
+        isAppSessionActive: isAppSessionActive,
+        sleep: { _ in })
+}
+
+func testInterceptedDiskMountsAtChosenPointWithInterceptedAction() throws {
+    let fixture = try makeInterceptionFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    let service = try makeInterceptionService(fixture, runner: { _, _, _, _ in
+        NTFSHelperResponse(success: true, mountSource: "/dev/disk7s1")
+    })
+
+    service.handleInterceptedDisk(bsdName: "disk4s1", volumeName: "NTFSTest", mediaRegistryID: 42)
+
+    try expect(fixture.helper.prepared?.action == .prepareInterceptedLocalMount, "intercepted disk must use the intercepted helper action")
+    try expect(fixture.helper.prepared?.mountPoint == "/Volumes/NTFSTest", "mount point must come from the chooser; got \(String(describing: fixture.helper.prepared?.mountPoint))")
+    try expect(fixture.helper.prepared?.devicePath == "/dev/disk4s1", "device path is /dev/<bsd>")
+    let recorded = try fixture.volumes.load()
+    try expect(recorded.contains { $0.bsdName == "disk4s1" }, "the mount must be recorded")
+    try expect(fixture.commandRunner.plans.isEmpty, "no diskutil unmount/mount on the intercepted path; got \(fixture.commandRunner.plans)")
+}
+
+func testInterceptedDiskFailureAllowsOnceThenRestoresSystemMount() throws {
+    // A volume name nobody has mounted: a live local mount at the chosen path would retain the claim instead.
+    let fixture = try makeInterceptionFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    let service = try makeInterceptionService(fixture, runner: { _, _, _, _ in
+        NTFSHelperResponse(success: false, message: "driver failed")
+    })
+
+    service.handleInterceptedDisk(bsdName: "disk4s1", volumeName: "A9NeverMountedVolume", mediaRegistryID: 42)
+
+    let last = fixture.commandRunner.plans.last.map { [$0.executable] + $0.arguments }
+    try expect(last == ["/usr/sbin/diskutil", "mount", "disk4s1"], "the system read-only mount must be restored; got \(fixture.commandRunner.plans)")
+    try expect(fixture.state.decide(ntfsInput()) == .approve, "the restore mount must have been allowed once")
+    try expect(fixture.state.decide(ntfsInput()) == .approve, "a failed disk keeps being approved")
+}
+
+func testInterceptedDiskSuccessClearsStaleFailureNotice() throws {
+    // A volume name nobody has mounted: a live local mount at the chosen path would retain the claim instead.
+    let fixture = try makeInterceptionFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    var shouldFail = true
+    let service = try makeInterceptionService(fixture, runner: { _, _, _, _ in
+        shouldFail ? NTFSHelperResponse(success: false, message: "hibernated", isHibernated: true)
+                   : NTFSHelperResponse(success: true, mountSource: "/dev/disk7s1")
+    })
+
+    service.handleInterceptedDisk(bsdName: "disk4s1", volumeName: "A9NeverMountedVolume", mediaRegistryID: 42)
+    let noticesAfterFailure = try fixture.alerts.load()
+    try expect(!noticesAfterFailure.isEmpty, "the failure must leave a notice")
+    shouldFail = false
+    service.handleInterceptedDisk(bsdName: "disk4s1", volumeName: "A9NeverMountedVolume", mediaRegistryID: 42)
+
+    let noticesAfterSuccess = try fixture.alerts.load()
+    try expect(noticesAfterSuccess.isEmpty, "a later successful mount must clear the stale notice; got \(noticesAfterSuccess)")
+}
+
+func testExistingPathRestoreAlsoAllowsOnce() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: base) }
+    try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+    let marker = base.appendingPathComponent("fuse-t-installed")
+    let daemon = base.appendingPathComponent("helper.plist")
+    let stamp = base.appendingPathComponent("installed-build")
+    try Data().write(to: marker)
+    try Data().write(to: daemon)
+    let bundled = NTFSBundledInstallerPaths()
+    try bundled.bundleBuild.write(to: stamp, atomically: true, encoding: .utf8)
+    let settings = JSONAppSettingsStore(directory: base.appendingPathComponent("settings"))
+    try settings.save(AppSettings(autoMountNTFSReadWrite: true))
+    let state = readyState()
+    let commandRunner = RecordingCommandRunner()
+    let service = NTFSAutoMountService(
+        settingsStore: settings,
+        driverInstaller: NTFSDriverInstaller(fuseTMarkerPath: marker.path,
+            versionStampPath: stamp.path, daemonPlistPath: daemon.path),
+        helperClient: RecordingHelperClient(responseToReturn: NTFSHelperResponse(success: false, message: "fuse-t failed")),
+        mountedVolumesStore: NTFSMountedVolumesStore(directory: base.appendingPathComponent("volumes")),
+        commandRunner: commandRunner,
+        alertStore: AlertStore(directory: base.appendingPathComponent("alerts")),
+        bundledInstallerPaths: bundled,
+        logger: AutoVolumeLogger(directory: base.appendingPathComponent("logs")),
+        localFSKitAvailability: { false },
+        diskIdentity: { _ in 42 },
+        isLiveReadWriteMount: { _ in false },
+        approvalState: state)
+
+    service.handleDiskEligibleForReadWrite(bsdName: "disk4s1", devicePath: "/dev/disk4s1",
+        volumeName: "NTFSTest", mountPoint: "/Volumes/NTFSTest",
+        filesystemPersonality: "ntfs", mountedFileSystemName: "ntfs")
+
+    let last = commandRunner.plans.last.map { [$0.executable] + $0.arguments }
+    try expect(last == ["/usr/sbin/diskutil", "mount", "disk4s1"], "FUSE-T failure must restore the system mount; got \(commandRunner.plans)")
+    try expect(state.decide(ntfsInput()) == .approve, "the restore mount must be approved")
+}
+
+func testRefreshApprovalStateMarksLiveMountActive() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: base) }
+    try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+    let volumes = NTFSMountedVolumesStore(directory: base.appendingPathComponent("volumes"))
+    try volumes.add(NTFSVolume(bsdName: "disk4s1", volumeName: "NTFSTest", devicePath: "/dev/disk4s1",
+        mountPoint: "/Volumes/NTFSTest", mountedAt: Date(), backend: .macFUSELocal,
+        mountSource: "/dev/disk7s1", mediaRegistryID: 42))
+    let state = readyState()
+    let service = NTFSAutoMountService(
+        settingsStore: JSONAppSettingsStore(directory: base.appendingPathComponent("settings")),
+        helperClient: RecordingLocalDescriptorClient(), mountedVolumesStore: volumes,
+        commandRunner: RecordingCommandRunner(),
+        alertStore: AlertStore(directory: base.appendingPathComponent("alerts")),
+        logger: AutoVolumeLogger(directory: base.appendingPathComponent("logs")),
+        localFSKitAvailability: { true },
+        diskIdentity: { _ in 42 },
+        isLiveReadWriteMount: { $0.mountPoint == "/Volumes/NTFSTest" },
+        approvalState: state)
+
+    service.refreshApprovalState()
+
+    try expect(state.decide(ntfsInput()) == .dissent(scheduleMount: false), "a live read-write disk must not be mounted again by the system")
+}
+
+func testExitingDiskIsNotRemountedReadWrite() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: base) }
+    try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+    let settings = JSONAppSettingsStore(directory: base.appendingPathComponent("settings"))
+    try settings.save(AppSettings(autoMountNTFSReadWrite: true))
+    let state = readyState()
+    state.setExiting("disk4s1", true)
+    let helper = RecordingLocalDescriptorClient()
+    let commandRunner = RecordingCommandRunner()
+    let service = NTFSAutoMountService(
+        settingsStore: settings, helperClient: helper,
+        mountedVolumesStore: NTFSMountedVolumesStore(directory: base.appendingPathComponent("volumes")),
+        commandRunner: commandRunner,
+        alertStore: AlertStore(directory: base.appendingPathComponent("alerts")),
+        logger: AutoVolumeLogger(directory: base.appendingPathComponent("logs")),
+        localFSKitAvailability: { true },
+        diskIdentity: { _ in 42 },
+        approvalState: state)
+
+    service.handleDiskEligibleForReadWrite(bsdName: "disk4s1", devicePath: "/dev/disk4s1",
+        volumeName: "NTFSTest", mountPoint: "/Volumes/NTFSTest",
+        filesystemPersonality: "ntfs", mountedFileSystemName: "ntfs")
+
+    try expect(helper.prepareAttempts == 0, "an exiting disk must stay read-only")
+    try expect(commandRunner.plans.isEmpty, "an exiting disk must not be touched; got \(commandRunner.plans)")
+}
+
+// Each early guard gives the disk back to the system. The restore must be allowed once for this
+// exact media, and it must be consumed by that one mount. `refreshApprovalState` turns readiness off
+// in these branches, so the test re-arms it to observe the allow-once entry on its own.
+private func checkEarlyGuardAllowsOnceAndRestores(_ name: String, mediaRegistryID: UInt64?,
+                                                 settingOn: Bool = true, helperInstalled: Bool = true,
+                                                 fsKitAvailable: Bool = true) throws {
+    let fixture = try makeInterceptionFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    let service = try makeInterceptionService(fixture, settingOn: settingOn,
+        helperInstalled: helperInstalled, fsKitAvailable: fsKitAvailable)
+
+    service.handleInterceptedDisk(bsdName: "disk4s1", volumeName: "NTFSTest", mediaRegistryID: mediaRegistryID)
+
+    let plans = fixture.commandRunner.plans.map { [$0.executable] + $0.arguments }
+    try expect(plans == [["/usr/sbin/diskutil", "mount", "disk4s1"]], "\(name): the system mount must be restored; got \(plans)")
+    try expect(fixture.helper.prepareAttempts == 0, "\(name): no read-write mount may be attempted")
+    fixture.state.setInterceptionReady(true)
+    try expect(fixture.state.decide(ntfsInput()) == .approve, "\(name): the restore must be allowed once for media 42")
+    try expect(fixture.state.decide(ntfsInput()) == .dissent(scheduleMount: true),
+        "\(name): allow-once must be consumed by that one mount, and the disk must not be marked failed")
+}
+
+func testInterceptedEarlyGuardsAllowOnceAndRestore() throws {
+    try checkEarlyGuardAllowsOnceAndRestores("setting off", mediaRegistryID: 42, settingOn: false)
+    try checkEarlyGuardAllowsOnceAndRestores("helper missing", mediaRegistryID: 42, helperInstalled: false)
+    try checkEarlyGuardAllowsOnceAndRestores("FSKit unavailable", mediaRegistryID: 42, fsKitAvailable: false)
+}
+
+func testRestoreFallsBackToDiskIdentityForAllowOnce() throws {
+    try checkEarlyGuardAllowsOnceAndRestores("unknown media", mediaRegistryID: nil, settingOn: false)
+}
+
+// The approval callback runs while `diskutil mount` is in flight, with the disk still pending.
+// If its media ID differs from the allow-once entry, stale readiness would dissent and leave the disk unmounted.
+func testEarlyGuardRestoreIsApprovedEvenWhenMediaDiffers() throws {
+    let fixture = try makeInterceptionFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    let service = try makeInterceptionService(fixture, settingOn: false)
+    try expect(fixture.state.decide(ntfsInput()) == .dissent(scheduleMount: true), "precondition: the disk was intercepted")
+    var decisionDuringMount: NTFSMountApprovalDecision?
+    fixture.commandRunner.onRun = { _ in decisionDuringMount = fixture.state.decide(ntfsInput(media: 99)) }
+
+    service.handleInterceptedDisk(bsdName: "disk4s1", volumeName: "NTFSTest", mediaRegistryID: 42)
+
+    try expect(decisionDuringMount == .approve, "the restore mount must be approved; got \(String(describing: decisionDuringMount))")
+}
+
+// A claimed disk cannot be mounted by the system: the claim must be released before `diskutil mount`.
+private func checkClaimReleasedBeforeRestore(_ name: String, diskIdentity: @escaping (String) -> UInt64?,
+                                             runner: @escaping (Int32, String, String, String) -> NTFSHelperResponse) throws {
+    let fixture = try makeInterceptionFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    var plansAtRelease: Int?
+    let service = try makeInterceptionService(fixture, diskIdentity: diskIdentity,
+        releaseLocalDisk: { _ in if plansAtRelease == nil { plansAtRelease = fixture.commandRunner.plans.count } },
+        runner: runner)
+
+    service.handleInterceptedDisk(bsdName: "disk4s1", volumeName: "A9NeverMountedVolume", mediaRegistryID: 42)
+
+    let last = fixture.commandRunner.plans.last.map { [$0.executable] + $0.arguments }
+    try expect(last == ["/usr/sbin/diskutil", "mount", "disk4s1"], "\(name): the system mount must be restored; got \(fixture.commandRunner.plans)")
+    try expect(plansAtRelease == 0, "\(name): the claim must be released before the restore; released after \(String(describing: plansAtRelease)) plans")
+}
+
+func testInterceptedFailureReleasesClaimBeforeRestore() throws {
+    try checkClaimReleasedBeforeRestore("driver failure", diskIdentity: { _ in 42 }, runner: { _, _, _, _ in
+        NTFSHelperResponse(success: false, message: "driver failed")
+    })
+    var identityCalls = 0
+    try checkClaimReleasedBeforeRestore("media changed during claim", diskIdentity: { _ in
+        identityCalls += 1
+        return identityCalls == 1 ? 43 : 42
+    }, runner: { _, _, _, _ in NTFSHelperResponse(success: false, message: "unexpected driver launch") })
+}
+
+func testRefreshApprovalStateComputesInterceptionReadiness() throws {
+    let ready = try makeInterceptionFixture()
+    defer { try? FileManager.default.removeItem(at: ready.base) }
+    ready.state.setInterceptionReady(false)
+    try makeInterceptionService(ready).refreshApprovalState()
+    try expect(ready.state.decide(ntfsInput()) == .dissent(scheduleMount: true), "setting on, FSKit and helper present: interception is ready")
+
+    for (name, settingOn, helperInstalled, fsKitAvailable) in [("setting off", false, true, true),
+                                                               ("helper missing", true, false, true),
+                                                               ("FSKit unavailable", true, true, false)] {
+        let fixture = try makeInterceptionFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.base) }
+        try makeInterceptionService(fixture, settingOn: settingOn, helperInstalled: helperInstalled,
+            fsKitAvailable: fsKitAvailable).refreshApprovalState()
+        try expect(fixture.state.decide(ntfsInput()) == .approve, "\(name): interception must not be ready")
+    }
+}
+
+// MARK: - Task B3: NTFSQuitCoordinator
+
+final class ScriptedQuitHelperClient: NTFSHelperClientProtocol {
+    var requests: [NTFSHelperRequest] = []
+    /// Keyed by "<action>|<mountPoint>". Missing keys get an idle list / a successful unmount.
+    var responses: [String: NTFSHelperResponse] = [:]
+
+    func script(_ action: NTFSHelperAction, _ mountPoint: String, _ response: NTFSHelperResponse) {
+        responses["\(action.rawValue)|\(mountPoint)"] = response
+    }
+
+    func send(_ request: NTFSHelperRequest) -> NTFSHelperResponse {
+        requests.append(request)
+        if let response = responses["\(request.action.rawValue)|\(request.mountPoint)"] {
+            return response
+        }
+        return request.action == .listOpenFiles
+            ? NTFSHelperResponse(success: true, busyProcesses: [])
+            : NTFSHelperResponse(success: true)
+    }
+}
+
+struct QuitFixture {
+    let base: URL
+    let store: NTFSMountedVolumesStore
+    let helper = ScriptedQuitHelperClient()
+    let runner = RecordingCommandRunner()
+    let state = readyState()
+    static let localDisk = NTFSVolume(bsdName: "disk4s1", volumeName: "A", devicePath: "/dev/disk4s1", mountPoint: "/Volumes/A",
+                                      mountedAt: Date(timeIntervalSince1970: 1_700_000_000), backend: .macFUSELocal,
+                                      mountSource: "/dev/disk4s1", mediaRegistryID: 42)
+    var diskA: NTFSVolume { Self.localDisk }
+    let diskB = NTFSVolume(bsdName: "disk5s1", volumeName: "B", devicePath: "/dev/disk5s1", mountPoint: "/Volumes/B",
+                           mountedAt: Date(timeIntervalSince1970: 1_700_000_100), backend: .fuseT)
+
+    init(volumes: [NTFSVolume]? = nil) throws {
+        base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        store = NTFSMountedVolumesStore(directory: base)
+        for volume in volumes ?? [diskA, diskB] { try store.add(volume) }
+    }
+}
+
+final class QuitCallLog {
+    var released: [String] = []
+    var remounted: [String] = []
+}
+
+/// Current IOMedia IDs as the DA callback would see them. disk5s1 is the FUSE-T disk whose record has none;
+/// disk4s1 deliberately differs from its recorded 42 so the tests show the recorded ID is preferred.
+func quitDiskIdentity(_ bsdName: String) -> UInt64? {
+    ["disk4s1": 4242, "disk5s1": 43][bsdName]
+}
+
+func makeQuitCoordinator(_ fixture: QuitFixture, _ calls: QuitCallLog,
+                         commandRunner: CommandRunner? = nil,
+                         isLive: @escaping (NTFSVolume) -> Bool = { _ in true },
+                         localMountSource: @escaping (String) -> String? = { _ in nil },
+                         diskIdentity: @escaping (String) -> UInt64? = quitDiskIdentity,
+                         sleep: @escaping (TimeInterval) -> Void = { _ in }) -> NTFSQuitCoordinator {
+    NTFSQuitCoordinator(
+        helperClient: fixture.helper,
+        mountedVolumesStore: fixture.store,
+        commandRunner: commandRunner ?? fixture.runner,
+        approvalState: fixture.state,
+        releaseLocalDisk: { calls.released.append($0) },
+        isLiveReadWriteMount: isLive,
+        remountReadWrite: { calls.remounted.append($0.bsdName) },
+        logger: AutoVolumeLogger(directory: fixture.base.appendingPathComponent("logs")),
+        localMountSource: localMountSource,
+        diskIdentity: diskIdentity,
+        sleep: sleep)
+}
+
+func quitRequestSummary(_ helper: ScriptedQuitHelperClient) -> [String] {
+    helper.requests.map { "\($0.action.rawValue) \($0.mountPoint)" }
+}
+
+/// With interception ready and no allow-once, only an active quit makes the callback approve.
+func isQuittingFlagSet(_ state: NTFSMountApprovalState) -> Bool {
+    state.decide(ntfsInput("disk9s1", media: 99)) == .approve
+}
+
+func testNTFSQuitCoordinatorReadyUnmountsAndHandsBack() throws {
+    let fixture = try QuitFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    let calls = QuitCallLog()
+    var stateAtHandBack: [String] = []
+    fixture.runner.onRun = { plan in
+        guard let bsd = plan.arguments.last else { return }
+        let recorded = ((try? fixture.store.load()) ?? []).contains { $0.bsdName == bsd }
+        stateAtHandBack.append("\(bsd) released=\(calls.released.contains(bsd)) recorded=\(recorded) exiting=\(fixture.state.isExiting(bsd))")
+    }
+
+    let outcome = makeQuitCoordinator(fixture, calls).prepareQuit(reason: .quit)
+
+    try expect(outcome == .ready, "two idle disks: ready, got \(outcome)")
+    try expect(stateAtHandBack == ["disk4s1 released=true recorded=false exiting=true",
+                                   "disk5s1 released=true recorded=false exiting=true"],
+               "claim released and record removed before diskutil mount: \(stateAtHandBack)")
+    try expect(quitRequestSummary(fixture.helper) == [
+        "listOpenFiles /Volumes/A", "listOpenFiles /Volumes/B",
+        "unmountGraceful /Volumes/A", "unmountGraceful /Volumes/B"
+    ], "preflight both disks before unmounting any: \(quitRequestSummary(fixture.helper))")
+    try expect(fixture.helper.requests[0].mountSource == "/dev/disk4s1", "local disk listing carries its mount source")
+    try expect(fixture.helper.requests[1].mountSource == nil, "FUSE-T disk listing has no mount source")
+    try expect(fixture.helper.requests[2].mountSource == "/dev/disk4s1", "local disk unmount carries its mount source")
+    let plans = fixture.runner.plans.map { ([$0.executable] + $0.arguments).joined(separator: " ") }
+    try expect(plans.contains("/usr/sbin/diskutil mount disk4s1"), "disk4s1 handed back to the system: \(plans)")
+    try expect(plans.contains("/usr/sbin/diskutil mount disk5s1"), "disk5s1 handed back to the system: \(plans)")
+    let remaining = try fixture.store.load()
+    try expect(remaining.isEmpty, "store records removed")
+    try expect(calls.released == ["disk4s1", "disk5s1"], "claims released: \(calls.released)")
+    try expect(fixture.state.isExiting("disk4s1") && fixture.state.isExiting("disk5s1"), "handed-back disks stay exiting")
+    try expect(isQuittingFlagSet(fixture.state), "ready keeps the quitting flag")
+    // Lift quitting and exiting so only the allow-once entries can approve.
+    fixture.state.setQuitting(false)
+    fixture.state.setExiting("disk4s1", false)
+    fixture.state.setExiting("disk5s1", false)
+    try expect(fixture.state.decide(ntfsInput("disk4s1", media: 42)) == .approve, "system mount of disk4s1 allowed once")
+    try expect(fixture.state.decide(ntfsInput("disk4s1", media: 42)) != .approve, "allow-once is single-use")
+    try expect(fixture.state.decide(ntfsInput("disk5s1", media: 99)) != .approve, "allow-once is bound to the recorded media")
+    try expect(fixture.state.decide(ntfsInput("disk5s1", media: 43)) == .approve, "system mount of disk5s1 allowed once")
+}
+
+func testNTFSQuitCoordinatorBusyTouchesNothing() throws {
+    let fixture = try QuitFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    let calls = QuitCallLog()
+    let finder = NTFSBusyProcess(pid: 412, name: "Finder")
+    fixture.helper.script(.listOpenFiles, "/Volumes/B", NTFSHelperResponse(success: true, busyProcesses: [finder]))
+    let before = try fixture.store.load()
+
+    let outcome = makeQuitCoordinator(fixture, calls).prepareQuit(reason: .quit)
+
+    try expect(outcome == .busy([NTFSBusyVolume(volumeName: "B", processes: [finder])]), "busy disk B reported, got \(outcome)")
+    try expect(!fixture.helper.requests.contains { $0.action == .unmountGraceful }, "no disk is unmounted")
+    let after = try fixture.store.load()
+    try expect(after == before, "store unchanged")
+    try expect(fixture.runner.plans.isEmpty && calls.released.isEmpty, "nothing handed back or released")
+    try expect(!fixture.state.isExiting("disk4s1") && !fixture.state.isExiting("disk5s1"), "no disk marked exiting")
+    try expect(!isQuittingFlagSet(fixture.state), "busy clears the quitting flag")
+}
+
+func testNTFSQuitCoordinatorBusyListsEveryBusyVolume() throws {
+    let fixture = try QuitFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    let finder = NTFSBusyProcess(pid: 412, name: "Finder")
+    let cleaner = NTFSBusyProcess(pid: 791, name: "CleanMyMac")
+    fixture.helper.script(.listOpenFiles, "/Volumes/A", NTFSHelperResponse(success: true, busyProcesses: [cleaner]))
+    fixture.helper.script(.listOpenFiles, "/Volumes/B", NTFSHelperResponse(success: true,
+        busyProcesses: [NTFSBusyProcess(pid: 88, name: "mds_stores"), finder]))
+
+    let outcome = makeQuitCoordinator(fixture, QuitCallLog()).prepareQuit(reason: .update)
+
+    try expect(outcome == .busy([NTFSBusyVolume(volumeName: "A", processes: [cleaner]),
+                                 NTFSBusyVolume(volumeName: "B", processes: [finder])]),
+               "both busy disks listed, Spotlight hidden, got \(outcome)")
+}
+
+func testNTFSQuitCoordinatorIgnoresSpotlightOnly() throws {
+    let fixture = try QuitFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    fixture.helper.script(.listOpenFiles, "/Volumes/A", NTFSHelperResponse(success: true,
+        busyProcesses: [NTFSBusyProcess(pid: 88, name: "mds_stores")]))
+
+    let outcome = makeQuitCoordinator(fixture, QuitCallLog()).prepareQuit(reason: .quit)
+
+    try expect(outcome == .ready, "Spotlight alone does not block quit, got \(outcome)")
+    try expect(quitRequestSummary(fixture.helper).prefix(2) == ["listOpenFiles /Volumes/A", "listOpenFiles /Volumes/B"],
+               "the scripted Spotlight listing was consulted: \(quitRequestSummary(fixture.helper))")
+}
+
+func testNTFSQuitCoordinatorTreatsListingFailureAsUnconfirmed() throws {
+    let fixture = try QuitFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    let calls = QuitCallLog()
+    fixture.helper.script(.listOpenFiles, "/Volumes/B", NTFSHelperResponse(success: false, message: "lsof failed"))
+    let before = try fixture.store.load()
+
+    let outcome = makeQuitCoordinator(fixture, calls).prepareQuit(reason: .quit)
+
+    guard case .unconfirmed = outcome else {
+        throw ManualTestFailure.failed("listing failure must be unconfirmed, got \(outcome)")
+    }
+    try expect(!fixture.helper.requests.contains { $0.action == .unmountGraceful }, "no unmount when unconfirmed")
+    let after = try fixture.store.load()
+    try expect(after == before, "store unchanged")
+    try expect(!fixture.state.isExiting("disk4s1") && !fixture.state.isExiting("disk5s1"), "no disk marked exiting")
+    try expect(!isQuittingFlagSet(fixture.state), "unconfirmed clears the quitting flag")
+}
+
+func testNTFSQuitCoordinatorTreatsMissingProcessListAsUnconfirmed() throws {
+    let fixture = try QuitFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    fixture.helper.script(.listOpenFiles, "/Volumes/A", NTFSHelperResponse(success: true, busyProcesses: nil))
+
+    let outcome = makeQuitCoordinator(fixture, QuitCallLog()).prepareQuit(reason: .quit)
+
+    guard case .unconfirmed = outcome else {
+        throw ManualTestFailure.failed("success without a process list must be unconfirmed, got \(outcome)")
+    }
+    try expect(!fixture.helper.requests.contains { $0.action == .unmountGraceful }, "no unmount when unconfirmed")
+    try expect(!isQuittingFlagSet(fixture.state), "unconfirmed clears the quitting flag")
+}
+
+func testNTFSQuitCoordinatorUnreadableStoreIsUnconfirmed() throws {
+    let fixture = try QuitFixture(volumes: [])
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    try FileManager.default.createDirectory(at: fixture.base, withIntermediateDirectories: true)
+    try Data("not json".utf8).write(to: fixture.base.appendingPathComponent("ntfs-volumes.json"))
+
+    let outcome = makeQuitCoordinator(fixture, QuitCallLog()).prepareQuit(reason: .appGone)
+
+    guard case .unconfirmed = outcome else {
+        throw ManualTestFailure.failed("unreadable store must be unconfirmed, got \(outcome)")
+    }
+    try expect(fixture.helper.requests.isEmpty, "no helper requests when the store is unreadable")
+    try expect(!isQuittingFlagSet(fixture.state), "unconfirmed clears the quitting flag")
+}
+
+func testNTFSQuitCoordinatorSkipsVolumesThatAreNotLive() throws {
+    let fixture = try QuitFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    let coordinator = makeQuitCoordinator(fixture, QuitCallLog(), isLive: { $0.bsdName == "disk4s1" })
+
+    let outcome = coordinator.prepareQuit(reason: .quit)
+
+    try expect(outcome == .ready, "ready, got \(outcome)")
+    try expect(quitRequestSummary(fixture.helper) == ["listOpenFiles /Volumes/A", "unmountGraceful /Volumes/A"],
+               "only the live mount is processed: \(quitRequestSummary(fixture.helper))")
+}
+
+func runQuitRace(_ fixture: QuitFixture, _ calls: QuitCallLog) -> (NTFSQuitCoordinator, NTFSQuitOutcome) {
+    fixture.helper.script(.unmountGraceful, "/Volumes/B", NTFSHelperResponse(success: false, message: "Resource busy"))
+    let coordinator = makeQuitCoordinator(fixture, calls)
+    return (coordinator, coordinator.prepareQuit(reason: .quit))
+}
+
+func testNTFSQuitCoordinatorRaceKeepsHandedBackDiskReadOnly() throws {
+    let fixture = try QuitFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    let calls = QuitCallLog()
+
+    let (_, outcome) = runQuitRace(fixture, calls)
+
+    try expect(outcome == .busy([NTFSBusyVolume(volumeName: "B", processes: [])]), "race reports disk B busy, got \(outcome)")
+    try expect(fixture.state.isExiting("disk4s1"), "handed-back disk4s1 stays exiting (read-only)")
+    try expect(!fixture.state.isExiting("disk5s1"), "failed disk5s1 is no longer exiting")
+    try expect(quitRequestSummary(fixture.helper).last == "listOpenFiles /Volumes/B", "failed disk is listed again")
+    let remaining = try fixture.store.load().map(\.bsdName)
+    try expect(remaining == ["disk5s1"], "only the handed-back record is removed")
+    try expect(calls.released == ["disk4s1"], "only the handed-back claim is released: \(calls.released)")
+    try expect(!isQuittingFlagSet(fixture.state), "race clears the quitting flag")
+}
+
+func testNTFSQuitCoordinatorRaceReportsRelistedProcesses() throws {
+    let fixture = try QuitFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    let finder = NTFSBusyProcess(pid: 412, name: "Finder")
+    // Disk B only becomes busy after the preflight: the busy list is scripted once disk A is handed back.
+    fixture.helper.script(.unmountGraceful, "/Volumes/B", NTFSHelperResponse(success: false, message: "Resource busy"))
+    let coordinator = makeQuitCoordinator(fixture, QuitCallLog())
+    fixture.runner.onRun = { plan in
+        if plan.arguments == ["mount", "disk4s1"] {
+            fixture.helper.script(.listOpenFiles, "/Volumes/B", NTFSHelperResponse(success: true,
+                busyProcesses: [NTFSBusyProcess(pid: 88, name: "mds_stores"), finder]))
+        }
+    }
+
+    let outcome = coordinator.prepareQuit(reason: .quit)
+
+    try expect(outcome == .busy([NTFSBusyVolume(volumeName: "B", processes: [finder])]),
+               "race reports the re-listed user-visible processes, got \(outcome)")
+}
+
+func testNTFSQuitCoordinatorCancelRemountsHandedBackDisks() throws {
+    let fixture = try QuitFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    let calls = QuitCallLog()
+    let (coordinator, _) = runQuitRace(fixture, calls)
+
+    coordinator.cancelQuit()
+
+    try expect(calls.remounted == ["disk4s1"], "handed-back disk remounted read-write: \(calls.remounted)")
+    try expect(!fixture.state.isExiting("disk4s1"), "disk4s1 no longer exiting")
+    try expect(!isQuittingFlagSet(fixture.state), "cancel clears the quitting flag")
+    coordinator.cancelQuit()
+    try expect(calls.remounted == ["disk4s1"], "a second cancel remounts nothing")
+}
+
+func testNTFSQuitCoordinatorRestoreFailureStillReady() throws {
+    let fixture = try QuitFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    let failingRunner = RecordingCommandRunner(result: CommandResult(exitCode: 1, stdout: "", stderr: "failed"))
+    let coordinator = makeQuitCoordinator(fixture, QuitCallLog(), commandRunner: failingRunner)
+
+    let outcome = coordinator.prepareQuit(reason: .quit)
+
+    try expect(outcome == .ready, "a failed system remount does not fail the quit, got \(outcome)")
+    try expect(failingRunner.plans.count == 2 * NTFSSystemMountRestore.maxAttempts,
+        "both disks still handed back, each tried \(NTFSSystemMountRestore.maxAttempts) times: \(failingRunner.plans)")
+}
+
+func testNTFSQuitCoordinatorNoMountsIsReady() throws {
+    let fixture = try QuitFixture(volumes: [])
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+
+    let outcome = makeQuitCoordinator(fixture, QuitCallLog()).prepareQuit(reason: .quit)
+
+    try expect(outcome == .ready, "no mounts: ready, got \(outcome)")
+    try expect(fixture.helper.requests.isEmpty && fixture.runner.plans.isEmpty, "no requests and no commands")
+}
+
+func testNTFSQuitOutcomeCodableRoundTrip() throws {
+    let outcomes: [NTFSQuitOutcome] = [
+        .ready,
+        .busy([NTFSBusyVolume(volumeName: "B", processes: [NTFSBusyProcess(pid: 412, name: "Finder")])]),
+        .unconfirmed("lsof failed")
+    ]
+    for outcome in outcomes {
+        let decoded = try JSONDecoder().decode(NTFSQuitOutcome.self, from: JSONEncoder().encode(outcome))
+        try expect(decoded == outcome, "outcome round trip: \(outcome)")
+    }
+    for reason in [NTFSQuitReason.quit, .update, .appGone] {
+        let decoded = try JSONDecoder().decode(NTFSQuitReason.self, from: JSONEncoder().encode(reason))
+        try expect(decoded == reason, "reason round trip: \(reason)")
+    }
+}
+
+func testNTFSMountApprovalRemoveReadWriteActive() throws {
+    let state = readyState()
+    state.setReadWriteActive(["disk4s1", "disk5s1"])
+
+    state.removeReadWriteActive("disk4s1")
+
+    try expect(state.decide(ntfsInput("disk4s1")) == .dissent(scheduleMount: true), "removed disk is no longer read-write active")
+    try expect(state.decide(ntfsInput("disk5s1")) == .dissent(scheduleMount: false), "other disk stays read-write active")
+}
+
+func testNTFSQuitCoordinatorHandsBackFUSETDiskWithoutRecordedMedia() throws {
+    for (label, identity) in [("current media ID resolved", quitDiskIdentity),
+                              ("media ID lookup failed", { (_: String) -> UInt64? in nil })] {
+        try checkFUSETHandBackIsApproved(label, diskIdentity: identity)
+    }
+}
+
+/// With the ID, allow-once approves. Without it, only dropping the read-write mark lets quitting/exiting approve.
+func checkFUSETHandBackIsApproved(_ label: String, diskIdentity: @escaping (String) -> UInt64?) throws {
+    let fixture = try QuitFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    // As the service leaves it: both disks marked read-write active, the FUSE-T record without a media ID.
+    fixture.state.setReadWriteActive(["disk4s1", "disk5s1"])
+    var decisionAtHandBack: NTFSMountApprovalDecision?
+    fixture.runner.onRun = { plan in
+        if plan.arguments == ["mount", "disk5s1"] {
+            decisionAtHandBack = fixture.state.decide(ntfsInput("disk5s1", media: 43))
+        }
+    }
+
+    let outcome = makeQuitCoordinator(fixture, QuitCallLog(), diskIdentity: diskIdentity).prepareQuit(reason: .quit)
+
+    try expect(outcome == .ready, "\(label): ready, got \(outcome)")
+    try expect(decisionAtHandBack == .approve,
+               "\(label): FUSE-T system mount is approved when diskutil mount runs, got \(String(describing: decisionAtHandBack))")
+}
+
+func testNTFSQuitCoordinatorResolvesMissingLocalMountSource() throws {
+    var intentRecord = QuitFixture.localDisk
+    intentRecord.mountSource = nil
+    let fixture = try QuitFixture(volumes: [intentRecord])
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+
+    let outcome = makeQuitCoordinator(fixture, QuitCallLog(),
+        localMountSource: { $0 == "/Volumes/A" ? "/dev/disk4s1" : nil }).prepareQuit(reason: .quit)
+
+    try expect(outcome == .ready, "ready, got \(outcome)")
+    try expect(fixture.helper.requests.map(\.mountSource) == ["/dev/disk4s1", "/dev/disk4s1"],
+               "listing and unmount carry the live mount source: \(fixture.helper.requests.map(\.mountSource))")
+}
+
+func testNTFSQuitCoordinatorUnknownLocalMountSourceIsUnconfirmed() throws {
+    var intentRecord = QuitFixture.localDisk
+    intentRecord.mountSource = nil
+    let fixture = try QuitFixture(volumes: [intentRecord])
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+
+    let outcome = makeQuitCoordinator(fixture, QuitCallLog()).prepareQuit(reason: .quit)
+
+    guard case .unconfirmed = outcome else {
+        throw ManualTestFailure.failed("local mount without a source must be unconfirmed, got \(outcome)")
+    }
+    try expect(fixture.helper.requests.isEmpty, "no helper request without a mount source")
+    try expect(!isQuittingFlagSet(fixture.state), "unconfirmed clears the quitting flag")
+}
+
+func testNTFSQuitCoordinatorHandsBackDiskWhenUnmountReplyIsLost() throws {
+    let fixture = try QuitFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    let calls = QuitCallLog()
+    // The helper unmounted /Volumes/B but its reply was lost.
+    fixture.helper.script(.unmountGraceful, "/Volumes/B", NTFSHelperResponse(success: false, message: "no response from NTFSPrivilegedHelper"))
+    let helper = fixture.helper
+    let isLive: (NTFSVolume) -> Bool = { volume in
+        !helper.requests.contains { $0.action == .unmountGraceful && $0.mountPoint == volume.mountPoint }
+    }
+
+    let outcome = makeQuitCoordinator(fixture, calls, isLive: isLive).prepareQuit(reason: .quit)
+
+    try expect(outcome == .ready, "a vanished mount is handed back, got \(outcome)")
+    let plans = fixture.runner.plans.map { $0.arguments }
+    try expect(plans.contains(["mount", "disk5s1"]), "disk5s1 handed back to the system: \(plans)")
+    let remaining = try fixture.store.load()
+    try expect(remaining.isEmpty, "record of the vanished mount removed")
+    try expect(fixture.state.isExiting("disk5s1") && calls.released == ["disk4s1", "disk5s1"], "disk5s1 released and kept exiting")
+}
+
+func makeQuitChannelTestPath() -> String {
+    "/tmp/ndm-\(UUID().uuidString.prefix(8)).sock"
+}
+
+func testNTFSQuitChannelRoundTrip() throws {
+    let path = makeQuitChannelTestPath()
+    let expected = NTFSQuitOutcome.busy([
+        NTFSBusyVolume(volumeName: "A", processes: [NTFSBusyProcess(pid: 1, name: "Finder")])
+    ])
+    let receivedLock = NSLock()
+    var received: NTFSQuitChannelRequest?
+    let server = NTFSQuitChannelServer(path: path) { request in
+        receivedLock.lock(); received = request; receivedLock.unlock()
+        return expected
+    }
+    try server.start()
+    defer { server.stop(); unlink(path) }
+
+    let outcome = NTFSQuitChannelClient.send(
+        NTFSQuitChannelRequest(command: .prepare, reason: .update), path: path, timeout: 5)
+
+    try expect(outcome == expected, "client should get the handler's outcome, got \(String(describing: outcome))")
+    receivedLock.lock(); let request = received; receivedLock.unlock()
+    try expect(request == NTFSQuitChannelRequest(command: .prepare, reason: .update),
+               "handler should receive prepare/update, got \(String(describing: request))")
+}
+
+func testNTFSQuitChannelClientReturnsNilQuicklyWhenNoServer() throws {
+    let path = makeQuitChannelTestPath()
+    let started = Date()
+    let outcome = NTFSQuitChannelClient.send(
+        NTFSQuitChannelRequest(command: .prepare, reason: .quit), path: path, timeout: 5)
+    let elapsed = Date().timeIntervalSince(started)
+    try expect(outcome == nil, "no server should give nil")
+    try expect(elapsed < 1, "no server should return quickly, took \(elapsed)s")
+}
+
+func testNTFSQuitChannelClientTimesOut() throws {
+    let path = makeQuitChannelTestPath()
+    let server = NTFSQuitChannelServer(path: path) { _ in
+        Thread.sleep(forTimeInterval: 2)
+        return .ready
+    }
+    try server.start()
+    defer { server.stop(); unlink(path) }
+
+    let started = Date()
+    let outcome = NTFSQuitChannelClient.send(
+        NTFSQuitChannelRequest(command: .prepare, reason: .quit), path: path, timeout: 0.5)
+    let elapsed = Date().timeIntervalSince(started)
+    try expect(outcome == nil, "a slow handler should time out to nil")
+    try expect(elapsed < 1.5, "timeout should be honoured, took \(elapsed)s")
+}
+
+/// Connects a raw Unix socket to `path` for quit-channel tests; nil if the connect fails.
+func connectRawQuitChannelSocket(_ path: String) -> Int32? {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return nil }
+    var one: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    var tv = timeval(tv_sec: 3, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    guard withRawQuitChannelAddress(path, { connect(fd, $0, $1) }) == 0 else { close(fd); return nil }
+    return fd
+}
+
+func withRawQuitChannelAddress(_ path: String, _ body: (UnsafePointer<sockaddr>, socklen_t) -> Int32) -> Int32 {
+    var address = sockaddr_un()
+    address.sun_family = sa_family_t(AF_UNIX)
+    let bytes = Array(path.utf8CString)
+    withUnsafeMutableBytes(of: &address.sun_path) { raw in
+        let target = raw.bindMemory(to: CChar.self)
+        for index in bytes.indices { target[index] = bytes[index] }
+    }
+    return withUnsafePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            body($0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+}
+
+func writeRawQuitChannelString(_ fd: Int32, _ text: String) -> Bool {
+    let bytes = Array(text.utf8)
+    return bytes.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) } == bytes.count
+}
+
+/// Records the reasons the handler saw, in order.
+final class QuitChannelReasonLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [NTFSQuitReason] = []
+    func append(_ reason: NTFSQuitReason) { lock.lock(); values.append(reason); lock.unlock() }
+    var reasons: [NTFSQuitReason] { lock.lock(); defer { lock.unlock() }; return values }
+}
+
+/// Critical regression: a client that queued while the handler was busy and then left
+/// must not kill the process with SIGPIPE, must not run the handler, and must not stop service.
+func testNTFSQuitChannelSurvivesClientThatLeftWhileQueued() throws {
+    let path = makeQuitChannelTestPath()
+    let log = QuitChannelReasonLog()
+    let busy = DispatchSemaphore(value: 0)
+    let server = NTFSQuitChannelServer(path: path) { request in
+        log.append(request.reason)
+        if request.reason == .quit {
+            busy.signal()
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+        return .ready
+    }
+    try server.start()
+    defer { server.stop(); unlink(path) }
+
+    let firstDone = DispatchSemaphore(value: 0)
+    Thread.detachNewThread {
+        _ = NTFSQuitChannelClient.send(NTFSQuitChannelRequest(command: .prepare, reason: .quit),
+                                       path: path, timeout: 5)
+        firstDone.signal()
+    }
+    try expect(busy.wait(timeout: .now() + 3) == .success, "first handler should start")
+
+    guard let abandoned = connectRawQuitChannelSocket(path) else {
+        throw ManualTestFailure.failed("queued client should connect")
+    }
+    _ = writeRawQuitChannelString(abandoned, "{\"command\":\"prepare\",\"reason\":\"appGone\"}\n")
+    close(abandoned)
+
+    try expect(firstDone.wait(timeout: .now() + 5) == .success, "first client should finish")
+    let outcome = NTFSQuitChannelClient.send(NTFSQuitChannelRequest(command: .cancel, reason: .update),
+                                             path: path, timeout: 5)
+    try expect(outcome == .ready, "server should keep serving, got \(String(describing: outcome))")
+    try expect(log.reasons == [.quit, .update],
+               "abandoned request must not run the handler, saw \(log.reasons)")
+}
+
+/// Binds a socket at `path` and closes it without listening, leaving a stale socket file.
+func makeStaleQuitChannelSocket(_ path: String) throws {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    defer { close(fd) }
+    guard fd >= 0, withRawQuitChannelAddress(path, { bind(fd, $0, $1) }) == 0 else {
+        throw ManualTestFailure.failed("could not create stale socket at \(path)")
+    }
+}
+
+func isSocketFile(_ path: String) -> Bool {
+    var info = stat()
+    return lstat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFSOCK
+}
+
+func testNTFSQuitChannelStopReturnsWhileHandlerRuns() throws {
+    let path = makeQuitChannelTestPath()
+    let entered = DispatchSemaphore(value: 0)
+    let server = NTFSQuitChannelServer(path: path) { _ in
+        entered.signal()
+        Thread.sleep(forTimeInterval: 2)
+        return .ready
+    }
+    try server.start()
+    defer { server.stop(); unlink(path) }
+    Thread.detachNewThread {
+        _ = NTFSQuitChannelClient.send(NTFSQuitChannelRequest(command: .prepare, reason: .quit),
+                                       path: path, timeout: 0.3)
+    }
+    try expect(entered.wait(timeout: .now() + 3) == .success, "handler should start")
+
+    let started = Date()
+    server.stop()
+    let elapsed = Date().timeIntervalSince(started)
+    try expect(elapsed < 0.5, "stop() must not wait for the handler, took \(elapsed)s")
+    try expect(!isSocketFile(path), "stop() should remove the socket file")
+}
+
+func testNTFSQuitChannelStopIsIdempotentAndRemovesFile() throws {
+    let path = makeQuitChannelTestPath()
+    let server = NTFSQuitChannelServer(path: path) { _ in .ready }
+    defer { server.stop(); unlink(path) }
+    server.stop()
+    try server.start()
+    try expect(isSocketFile(path), "start() should create the socket file")
+    server.stop()
+    try expect(!isSocketFile(path), "stop() should remove the socket file")
+    server.stop()
+    let outcome = NTFSQuitChannelClient.send(NTFSQuitChannelRequest(command: .prepare, reason: .quit),
+                                             path: path, timeout: 1)
+    try expect(outcome == nil, "a stopped server should not answer")
+}
+
+func testNTFSQuitChannelStartRefusesRegularFile() throws {
+    let path = makeQuitChannelTestPath()
+    try "keep me".write(toFile: path, atomically: false, encoding: .utf8)
+    defer { unlink(path) }
+    let server = NTFSQuitChannelServer(path: path) { _ in .ready }
+    defer { server.stop() }
+    do {
+        try server.start()
+        throw ManualTestFailure.failed("start() should refuse a regular file at the socket path")
+    } catch NTFSQuitChannelError.pathOccupied {
+    }
+    let content = try? String(contentsOfFile: path, encoding: .utf8)
+    try expect(content == "keep me", "regular file must be left alone, got \(String(describing: content))")
+}
+
+func testNTFSQuitChannelStartRefusesSymlink() throws {
+    let path = makeQuitChannelTestPath()
+    // The target is a stale socket we own, so only following the link would make it look removable.
+    let target = makeQuitChannelTestPath()
+    try makeStaleQuitChannelSocket(target)
+    defer { unlink(path); unlink(target) }
+    try expect(symlink(target, path) == 0, "symlink setup failed")
+    let server = NTFSQuitChannelServer(path: path) { _ in .ready }
+    defer { server.stop() }
+    do {
+        try server.start()
+        throw ManualTestFailure.failed("start() should refuse a symlink at the socket path")
+    } catch NTFSQuitChannelError.pathOccupied {
+    }
+    var info = stat()
+    try expect(lstat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFLNK, "symlink must be left alone")
+    try expect(isSocketFile(target), "symlink target must be left alone")
+}
+
+func testNTFSQuitChannelStartReplacesStaleOwnSocket() throws {
+    let path = makeQuitChannelTestPath()
+    try makeStaleQuitChannelSocket(path)
+    let server = NTFSQuitChannelServer(path: path) { _ in .ready }
+    defer { server.stop(); unlink(path) }
+    try server.start()
+    let outcome = NTFSQuitChannelClient.send(NTFSQuitChannelRequest(command: .prepare, reason: .quit),
+                                             path: path, timeout: 3)
+    try expect(outcome == .ready, "server should replace the stale socket, got \(String(describing: outcome))")
+}
+
+func testNTFSQuitChannelStartRefusesRunningServer() throws {
+    let path = makeQuitChannelTestPath()
+    let first = NTFSQuitChannelServer(path: path) { _ in .ready }
+    try first.start()
+    defer { first.stop(); unlink(path) }
+    let second = NTFSQuitChannelServer(path: path) { _ in .unconfirmed("second") }
+    defer { second.stop() }
+    do {
+        try second.start()
+        throw ManualTestFailure.failed("start() should refuse a path a running server answers on")
+    } catch NTFSQuitChannelError.serverRunning {
+    }
+    let outcome = NTFSQuitChannelClient.send(NTFSQuitChannelRequest(command: .prepare, reason: .quit),
+                                             path: path, timeout: 3)
+    try expect(outcome == .ready, "the first server should keep serving, got \(String(describing: outcome))")
+}
+
+func testNTFSQuitChannelClientReturnsNilQuicklyWhenRefused() throws {
+    let path = makeQuitChannelTestPath()
+    try makeStaleQuitChannelSocket(path)
+    defer { unlink(path) }
+    let started = Date()
+    let outcome = NTFSQuitChannelClient.send(NTFSQuitChannelRequest(command: .prepare, reason: .quit),
+                                             path: path, timeout: 5)
+    let elapsed = Date().timeIntervalSince(started)
+    try expect(outcome == nil, "refused connection should give nil")
+    try expect(elapsed < 1, "refused connection should return quickly, took \(elapsed)s")
+}
+
+func testNTFSQuitChannelClientAcceptsInfiniteTimeout() throws {
+    let path = makeQuitChannelTestPath()
+    let outcome = NTFSQuitChannelClient.send(NTFSQuitChannelRequest(command: .prepare, reason: .quit),
+                                             path: path, timeout: .infinity)
+    try expect(outcome == nil, "no server should give nil without trapping")
+}
+
+func testNTFSQuitChannelServerSurvivesGarbageRequest() throws {
+    let path = makeQuitChannelTestPath()
+    let log = QuitChannelReasonLog()
+    let server = NTFSQuitChannelServer(path: path) { log.append($0.reason); return .ready }
+    try server.start()
+    defer { server.stop(); unlink(path) }
+    guard let raw = connectRawQuitChannelSocket(path) else { throw ManualTestFailure.failed("connect failed") }
+    defer { close(raw) }
+    try expect(writeRawQuitChannelString(raw, "not json\n"), "garbage write failed")
+    var byte: UInt8 = 0
+    try expect(read(raw, &byte, 1) == 0, "garbage request should be closed without a reply")
+    let outcome = NTFSQuitChannelClient.send(NTFSQuitChannelRequest(command: .prepare, reason: .update),
+                                             path: path, timeout: 3)
+    try expect(outcome == .ready, "server should keep serving after garbage")
+    try expect(log.reasons == [.update], "garbage must not reach the handler, saw \(log.reasons)")
+}
+
+func testNTFSQuitChannelServerSurvivesOversizedRequest() throws {
+    let path = makeQuitChannelTestPath()
+    let log = QuitChannelReasonLog()
+    let server = NTFSQuitChannelServer(path: path, requestTimeout: 2) { log.append($0.reason); return .ready }
+    try server.start()
+    defer { server.stop(); unlink(path) }
+    guard let raw = connectRawQuitChannelSocket(path) else { throw ManualTestFailure.failed("connect failed") }
+    let total = 2 * 1_048_576
+    let chunk = [UInt8](repeating: 0x61, count: 65_536)
+    var written = 0
+    while written < total {
+        let count = chunk.withUnsafeBytes { write(raw, $0.baseAddress, $0.count) }
+        guard count > 0 else { break }
+        written += count
+    }
+    close(raw)
+    try expect(written < total, "server should drop a request over 1 MiB before reading it all")
+    let outcome = NTFSQuitChannelClient.send(NTFSQuitChannelRequest(command: .prepare, reason: .update),
+                                             path: path, timeout: 3)
+    try expect(outcome == .ready, "server should keep serving after an oversized request")
+    try expect(log.reasons == [.update], "oversized request must not reach the handler, saw \(log.reasons)")
+}
+
+func testNTFSQuitChannelServerSurvivesRequestWithoutNewline() throws {
+    let path = makeQuitChannelTestPath()
+    let log = QuitChannelReasonLog()
+    let server = NTFSQuitChannelServer(path: path, requestTimeout: 0.3) { log.append($0.reason); return .ready }
+    try server.start()
+    defer { server.stop(); unlink(path) }
+    guard let raw = connectRawQuitChannelSocket(path) else { throw ManualTestFailure.failed("connect failed") }
+    defer { close(raw) }
+    try expect(writeRawQuitChannelString(raw, "{\"command\":\"prepare\""), "partial write failed")
+    let outcome = NTFSQuitChannelClient.send(NTFSQuitChannelRequest(command: .prepare, reason: .update),
+                                             path: path, timeout: 3)
+    try expect(outcome == .ready, "a silent client should time out and the server keep serving")
+    try expect(log.reasons == [.update], "the unfinished request must not reach the handler, saw \(log.reasons)")
+}
+
+/// A server that sends one byte every 0.2 s must not stretch the client past its total timeout.
+func testNTFSQuitChannelClientEnforcesTotalDeadline() throws {
+    let path = makeQuitChannelTestPath()
+    let listener = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard listener >= 0, withRawQuitChannelAddress(path, { bind(listener, $0, $1) }) == 0,
+          listen(listener, 1) == 0 else {
+        close(listener)
+        throw ManualTestFailure.failed("trickle server setup failed")
+    }
+    defer { close(listener); unlink(path) }
+    Thread.detachNewThread {
+        var descriptor = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
+        guard poll(&descriptor, 1, 3000) > 0 else { return }
+        let client = accept(listener, nil, nil)
+        guard client >= 0 else { return }
+        defer { close(client) }
+        var one: Int32 = 1
+        setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        for _ in 0..<15 {
+            Thread.sleep(forTimeInterval: 0.2)
+            guard writeRawQuitChannelString(client, "{") else { return }
+        }
+    }
+    let started = Date()
+    let outcome = NTFSQuitChannelClient.send(NTFSQuitChannelRequest(command: .prepare, reason: .quit),
+                                             path: path, timeout: 0.5)
+    let elapsed = Date().timeIntervalSince(started)
+    try expect(outcome == nil, "a trickling server should give nil")
+    try expect(elapsed < 1.0, "client must enforce a total deadline, took \(elapsed)s")
+}
+
+func testNTFSQuitChannelMkdirFailureReportsPOSIXError() throws {
+    let blocker = makeQuitChannelTestPath()
+    try "file".write(toFile: blocker, atomically: false, encoding: .utf8)
+    defer { unlink(blocker) }
+    let server = NTFSQuitChannelServer(path: blocker + "/x/q.sock") { _ in .ready }
+    defer { server.stop() }
+    do {
+        try server.start()
+        throw ManualTestFailure.failed("start() should fail when the parent cannot be created")
+    } catch NTFSQuitChannelError.systemCall(let name, let code) {
+        try expect(name == "mkdir" && code == ENOTDIR, "expected mkdir/ENOTDIR, got \(name)/\(code)")
+    }
+}
+
+func testNTFSQuitChannelDefaultPathFitsSocketLimit() throws {
+    let path = NTFSQuitChannel.defaultSocketPath
+    try expect(path.utf8.count <= 103, "default socket path too long: \(path)")
+}
+
+// MARK: - Task B6: quit prompt
+
+func testNTFSQuitPromptNilWhenReady() throws {
+    try expect(NTFSQuitPrompt.make(for: .ready, language: .zh) == nil, "A ready outcome must quit without a prompt")
+}
+
+func testNTFSQuitPromptBusyListsProcesses() throws {
+    let outcome = NTFSQuitOutcome.busy([NTFSBusyVolume(volumeName: "NTFSTest", processes: [
+        NTFSBusyProcess(pid: 412, name: "Finder"), NTFSBusyProcess(pid: 791, name: "CleanMyMac")])])
+    guard let prompt = NTFSQuitPrompt.make(for: outcome, language: .zh) else {
+        throw ManualTestFailure.failed("A busy outcome must produce a prompt")
+    }
+    try expect(prompt.title == "NTFSTest 正在被使用，暂时不能退出", "title: \(prompt.title)")
+    try expect(prompt.message.contains("Finder (412)") && prompt.message.contains("CleanMyMac (791)"), "message: \(prompt.message)")
+    try expect(prompt.buttons.map(\.action) == [.retry, .cancel], "buttons: \(prompt.buttons)")
+    try expect(prompt.buttons.first?.title == "重试退出", "default button: \(prompt.buttons)")
+}
+
+func testNTFSQuitPromptBusyFoldsLongLists() throws {
+    let processes = (1...10).map { NTFSBusyProcess(pid: Int32(100 + $0), name: "App\($0)") }
+    let prompt = NTFSQuitPrompt.make(for: .busy([NTFSBusyVolume(volumeName: "NTFSTest", processes: processes)]), language: .zh)
+    try expect(prompt?.message.contains("还有 2 个") == true, "message: \(prompt?.message ?? "nil")")
+    try expect(prompt?.message.contains("App8 (108)") == true && prompt?.message.contains("App9 (109)") == false,
+        "Only the first 8 processes are listed: \(prompt?.message ?? "nil")")
+}
+
+func testNTFSQuitPromptUnconfirmedOffersQuitAnyway() throws {
+    for outcome in [nil, NTFSQuitOutcome.unconfirmed("x")] {
+        guard let prompt = NTFSQuitPrompt.make(for: outcome, language: .zh) else {
+            throw ManualTestFailure.failed("No answer / unconfirmed must produce a prompt")
+        }
+        try expect(prompt.buttons.map(\.action) == [.retry, .cancel, .quitAnyway], "buttons for \(String(describing: outcome)): \(prompt.buttons)")
+        try expect(prompt.title == "无法确认磁盘是否空闲", "title: \(prompt.title)")
+        try expect(prompt.buttons.last?.title == "仍然退出", "quit anyway title: \(prompt.buttons)")
+    }
+}
+
+// Every holder was filtered out (e.g. only Spotlight) yet the unmount still failed: there is
+// nothing the user can stop, so Quit Anyway is offered (controller ruling, spec 6.5).
+func testNTFSQuitPromptBusyWithoutProcessesOffersQuitAnyway() throws {
+    let volumes = [NTFSBusyVolume(volumeName: "A", processes: []), NTFSBusyVolume(volumeName: "B", processes: [])]
+    let prompt = NTFSQuitPrompt.make(for: .busy(volumes), language: .zh)
+    try expect(prompt?.title == "A、B 正在被使用，暂时不能退出", "title: \(prompt?.title ?? "nil")")
+    try expect(prompt?.message == "未能确定是哪个程序在使用该磁盘。如果选择\"仍然退出\"，磁盘保持读写挂载，不会打断任何传输。",
+        "message: \(prompt?.message ?? "nil")")
+    try expect(prompt?.buttons.map(\.action) == [.retry, .cancel, .quitAnyway], "buttons: \(String(describing: prompt?.buttons))")
+    try expect(prompt?.buttons.first?.title == "重试退出", "default button: \(String(describing: prompt?.buttons))")
+}
+
+func testNTFSQuitPromptBusyWithNamedProcessOffersNoQuitAnyway() throws {
+    let volumes = [NTFSBusyVolume(volumeName: "A", processes: []),
+                   NTFSBusyVolume(volumeName: "B", processes: [NTFSBusyProcess(pid: 9, name: "cp")])]
+    let prompt = NTFSQuitPrompt.make(for: .busy(volumes), language: .zh)
+    try expect(prompt?.buttons.map(\.action) == [.retry, .cancel], "buttons: \(String(describing: prompt?.buttons))")
+    try expect(prompt?.message.contains("cp (9)") == true, "message: \(prompt?.message ?? "nil")")
+}
+
+// Where a message quotes the Quit Anyway button, the quote must be the button's own label.
+func testNTFSQuitPromptQuotedButtonMatchesLabel() throws {
+    for language in [ResolvedLanguage.zh, .ko, .ja, .ru] {
+        let label = L10n.t(.quitButtonQuitAnyway, args: [], in: language)
+        for outcome in [NTFSQuitOutcome.unconfirmed("x"), .busy([NTFSBusyVolume(volumeName: "A", processes: [])])] {
+            let prompt = NTFSQuitPrompt.make(for: outcome, language: language)
+            try expect(prompt?.message.contains(label) == true, "\(language) message must quote \(label): \(prompt?.message ?? "nil")")
+            try expect(prompt?.buttons.last?.title == label, "\(language) last button: \(String(describing: prompt?.buttons))")
+        }
+    }
+}
+
+func testNTFSQuitApprovalIsOneShotAndExpires() throws {
+    var approval = NTFSQuitApproval(window: 10)
+    let start = Date(timeIntervalSince1970: 1_000)
+    try expect(!approval.consume(now: start), "nothing granted yet")
+    approval.grant(now: start)
+    try expect(approval.consume(now: start.addingTimeInterval(9)), "granted approval is honoured inside the window")
+    try expect(!approval.consume(now: start.addingTimeInterval(9)), "an approval is consumed once")
+    approval.grant(now: start)
+    try expect(!approval.consume(now: start.addingTimeInterval(10)), "an approval expires at the end of the window")
+    try expect(!approval.consume(now: start), "an expired approval is gone, not kept for later")
+    approval.grant(now: start)
+    approval.clear()
+    try expect(!approval.consume(now: start), "a cleared approval is not honoured")
+}
+
+func testNTFSQuitPromptTruncatesLongNames() throws {
+    let longVolume = String(repeating: "V", count: 60)
+    let longProcess = String(repeating: "P", count: 60)
+    let prompt = NTFSQuitPrompt.make(for: .busy([NTFSBusyVolume(volumeName: longVolume, processes: [
+        NTFSBusyProcess(pid: 7, name: longProcess)])]), language: .en)
+    let shortVolume = String(repeating: "V", count: 39) + "…"
+    let shortProcess = String(repeating: "P", count: 39) + "…"
+    try expect(prompt?.title.hasPrefix(shortVolume + " is in use") == true, "title: \(prompt?.title ?? "nil")")
+    try expect(prompt?.message.contains(shortProcess + " (7)") == true, "message: \(prompt?.message ?? "nil")")
+    try expect(prompt?.message.contains(String(repeating: "P", count: 40)) == false, "process name must be cut to 40 characters")
+    let exact = String(repeating: "E", count: 40)
+    let untouched = NTFSQuitPrompt.make(for: .busy([NTFSBusyVolume(volumeName: exact, processes: [])]), language: .en)
+    try expect(untouched?.title.hasPrefix(exact + " is in use") == true, "a 40-character name is kept whole: \(untouched?.title ?? "nil")")
+}
+
+func testNTFSQuitPromptJoinsMultipleVolumes() throws {
+    let volumes = [
+        NTFSBusyVolume(volumeName: "A", processes: [NTFSBusyProcess(pid: 1, name: "Finder")]),
+        NTFSBusyVolume(volumeName: "B", processes: [NTFSBusyProcess(pid: 1, name: "Finder"), NTFSBusyProcess(pid: 2, name: "cp")])]
+    let zh = NTFSQuitPrompt.make(for: .busy(volumes), language: .zh)
+    try expect(zh?.title == "A、B 正在被使用，暂时不能退出", "zh title: \(zh?.title ?? "nil")")
+    let ja = NTFSQuitPrompt.make(for: .busy(volumes), language: .ja)
+    try expect(ja?.title.hasPrefix("A、B") == true, "ja title: \(ja?.title ?? "nil")")
+    let en = NTFSQuitPrompt.make(for: .busy(volumes), language: .en)
+    try expect(en?.title == "A, B is in use, so NetDiskMount can't quit yet", "en title: \(en?.title ?? "nil")")
+    let message = en?.message ?? ""
+    try expect(message.components(separatedBy: "Finder (1)").count == 2, "a process holding both disks is listed once: \(message)")
+    try expect(message.contains("cp (2)"), "message: \(message)")
+}
+
+func testNTFSQuitPreflightTreatsUnreadableStoreAsMaybeLive() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: base) }
+    try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+    try Data("not json".utf8).write(to: base.appendingPathComponent("ntfs-volumes.json"))
+    let unreadable = NTFSMountedVolumesStore(directory: base)
+    try expect(NTFSQuitPreflight.mightHaveLiveMounts(store: unreadable, isLive: { _ in false }),
+        "An unreadable store must run the quit flow, not skip it")
+
+    let emptyStore = NTFSMountedVolumesStore(directory: base.appendingPathComponent("empty"))
+    try expect(!NTFSQuitPreflight.mightHaveLiveMounts(store: emptyStore, isLive: { _ in true }), "no records means no live mounts")
+
+    let recorded = NTFSMountedVolumesStore(directory: base.appendingPathComponent("recorded"))
+    try recorded.add(NTFSVolume(bsdName: "disk4s1", volumeName: "NTFSTest", devicePath: "/dev/disk4s1",
+        mountPoint: "/Volumes/NTFSTest", mountedAt: Date()))
+    try expect(!NTFSQuitPreflight.mightHaveLiveMounts(store: recorded, isLive: { _ in false }), "a stale record is not live")
+    try expect(NTFSQuitPreflight.mightHaveLiveMounts(store: recorded, isLive: { _ in true }), "a live record runs the flow")
+}
+
+// MARK: - Final fix wave
+
+// I1: read-write takeover needs an active App session and no quit in progress.
+func testApprovalAllowsReadWriteTakeoverOnlyInActiveSessionWithoutQuit() throws {
+    try expect(NTFSMountApprovalState().allowsReadWriteTakeover, "a fresh state allows takeover")
+    let inactive = NTFSMountApprovalState()
+    inactive.setSessionActive(false)
+    try expect(!inactive.allowsReadWriteTakeover, "an inactive session forbids takeover")
+    let quitting = NTFSMountApprovalState()
+    quitting.setQuitting(true)
+    try expect(!quitting.allowsReadWriteTakeover, "a quit in progress forbids takeover")
+    quitting.setQuitting(false)
+    try expect(quitting.allowsReadWriteTakeover, "a cancelled quit allows takeover again")
+}
+
+/// A path-2 service with interception settings on and the helper installed, for an ordinary system-mounted disk.
+private func makePathTwoService(_ fixture: InterceptionFixture) throws -> NTFSAutoMountService {
+    try makeInterceptionService(fixture, runner: { _, _, _, _ in
+        NTFSHelperResponse(success: true, mountSource: "/dev/disk7s1")
+    })
+}
+
+func testPathTwoSkipsTakeoverWhileQuittingOrSessionInactive() throws {
+    for (name, configure) in [("quitting", { (state: NTFSMountApprovalState) in state.setQuitting(true) }),
+                              ("session inactive", { (state: NTFSMountApprovalState) in state.setSessionActive(false) })] {
+        let fixture = try makeInterceptionFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.base) }
+        configure(fixture.state)
+        let service = try makePathTwoService(fixture)
+
+        service.handleDiskEligibleForReadWrite(bsdName: "disk4s1", devicePath: "/dev/disk4s1",
+            volumeName: "NTFSTest", mountPoint: "/Volumes/NTFSTest",
+            filesystemPersonality: "ntfs", mountedFileSystemName: "ntfs")
+
+        try expect(fixture.helper.prepareAttempts == 0, "\(name): the read-only disk must not be taken over")
+        try expect(fixture.commandRunner.plans.isEmpty, "\(name): nothing may be run; got \(fixture.commandRunner.plans)")
+    }
+}
+
+func testPathTwoStillRemovesNativeDuplicateWhileQuitting() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: base) }
+    let commandRunner = RecordingCommandRunner()
+    let state = readyState()
+    state.setQuitting(true)
+    let service = try makeServiceWithLiveLocalMount(base: base, commandRunner: commandRunner,
+        helper: RecordingLocalDescriptorClient(), approvalState: state)
+
+    service.handleDiskEligibleForReadWrite(bsdName: "disk4s1", devicePath: "/dev/disk4s1",
+        volumeName: "NTFSTest", mountPoint: "/Volumes/NTFSTest 1",
+        filesystemPersonality: "ntfs", mountedFileSystemName: "ntfs")
+
+    let plans = commandRunner.plans.map { [$0.executable] + $0.arguments }
+    try expect(plans == [["/usr/sbin/diskutil", "unmount", "/Volumes/NTFSTest 1"]],
+        "duplicate cleanup is not a takeover and must still run; got \(plans)")
+}
+
+func testInterceptedDiskIsGivenBackWhenSessionInactiveOrQuitting() throws {
+    for (name, configure) in [("quitting", { (state: NTFSMountApprovalState) in state.setQuitting(true) }),
+                              ("session inactive", { (state: NTFSMountApprovalState) in state.setSessionActive(false) })] {
+        let fixture = try makeInterceptionFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.base) }
+        configure(fixture.state)
+        let service = try makePathTwoService(fixture)
+
+        service.handleInterceptedDisk(bsdName: "disk4s1", volumeName: "NTFSTest", mediaRegistryID: 42)
+
+        let plans = fixture.commandRunner.plans.map { [$0.executable] + $0.arguments }
+        try expect(plans == [["/usr/sbin/diskutil", "mount", "disk4s1"]], "\(name): the system mount must be restored; got \(plans)")
+        try expect(fixture.helper.prepareAttempts == 0, "\(name): no read-write mount may be attempted")
+        fixture.state.setQuitting(false)
+        fixture.state.setSessionActive(true)
+        try expect(fixture.state.decide(ntfsInput()) == .approve, "\(name): the restore is allowed once for media 42")
+        try expect(fixture.state.decide(ntfsInput()) == .dissent(scheduleMount: true),
+            "\(name): the disk must not be marked failed, so a later session intercepts it again")
+    }
+}
+
+func testInterceptedDiskIsGivenBackWhenAppSessionHasEnded() throws {
+    let fixture = try makeInterceptionFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    let service = try makeInterceptionService(fixture, isAppSessionActive: { false }, runner: { _, _, _, _ in
+        NTFSHelperResponse(success: true, mountSource: "/dev/disk7s1")
+    })
+
+    service.handleInterceptedDisk(bsdName: "disk4s1", volumeName: "NTFSTest", mediaRegistryID: 42)
+
+    let plans = fixture.commandRunner.plans.map { [$0.executable] + $0.arguments }
+    try expect(plans == [["/usr/sbin/diskutil", "mount", "disk4s1"]], "the system mount must be restored; got \(plans)")
+    try expect(fixture.helper.prepareAttempts == 0, "no read-write mount may be attempted after the App is gone")
+    try expect(!fixture.state.allowsReadWriteTakeover, "the stale session flag is turned off at once")
+}
+
+// I2: the Agent's watchdog cancels a quit that has been pending far too long.
+func testApprovalQuittingSinceTracksTheStartOfTheQuit() throws {
+    let state = NTFSMountApprovalState()
+    let t0 = Date(timeIntervalSince1970: 1_000_000)
+    try expect(!state.isQuittingLongerThan(120, now: t0.addingTimeInterval(1_000)), "not quitting is never too long")
+    state.setQuitting(true, now: t0)
+    try expect(!state.isQuittingLongerThan(120, now: t0.addingTimeInterval(119)), "119 s is not too long")
+    try expect(state.isQuittingLongerThan(120, now: t0.addingTimeInterval(121)), "121 s is too long")
+    state.setQuitting(true, now: t0.addingTimeInterval(100))
+    try expect(!state.isQuittingLongerThan(120, now: t0.addingTimeInterval(121)),
+        "a new prepare (setQuitting(true) again) is a new quit attempt and restarts the clock")
+    try expect(state.isQuittingLongerThan(120, now: t0.addingTimeInterval(221)), "the restarted clock runs out too")
+    state.setQuitting(false, now: t0.addingTimeInterval(200))
+    try expect(!state.isQuittingLongerThan(120, now: t0.addingTimeInterval(1_000)), "clearing the quit clears the clock")
+    state.setQuitting(true, now: t0.addingTimeInterval(1_000))
+    try expect(!state.isQuittingLongerThan(120, now: t0.addingTimeInterval(1_100)), "a new quit starts a new clock")
+}
+
+// I3: rule 3 refuses only the exact media that has our read-write mount.
+func testApprovalReadWriteActiveMatchesMedia() throws {
+    let same = readyState()
+    same.setReadWriteActive(["disk4s1": 42])
+    try expect(same.decide(ntfsInput(media: 42)) == .dissent(scheduleMount: false), "same bsd and same media is refused without a new mount")
+    let swapped = readyState()
+    swapped.setReadWriteActive(["disk4s1": 42])
+    try expect(swapped.decide(ntfsInput(media: 99)) == .dissent(scheduleMount: true),
+        "a different media on a reused bsd name falls through to normal interception")
+    let unrecorded = readyState()
+    unrecorded.setReadWriteActive(["disk4s1": nil])
+    try expect(unrecorded.decide(ntfsInput(media: 99)) == .dissent(scheduleMount: false), "an unrecorded media ID matches any media")
+    let unobserved = readyState()
+    unobserved.setReadWriteActive(["disk4s1": 42])
+    let noID = NTFSMountApprovalInput(bsdName: "disk4s1", volumeKind: "ntfs", mediaRegistryID: nil, isEligibleDevice: false)
+    try expect(unobserved.decide(noID) == .dissent(scheduleMount: false),
+        "an unreadable media ID cannot prove a swap, so the live read-write disk is still refused")
+    unobserved.removeReadWriteActive("disk4s1")
+    try expect(unobserved.decide(ntfsInput(media: 42)) == .dissent(scheduleMount: true), "removal still works by bsd name")
+}
+
+func testRefreshApprovalStateRecordsMediaOfLiveMounts() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: base) }
+    let commandRunner = RecordingCommandRunner()
+    let state = readyState()
+    let service = try makeServiceWithLiveLocalMount(base: base, commandRunner: commandRunner,
+        helper: RecordingLocalDescriptorClient(), approvalState: state)
+    try service.refreshApprovalStateKeepingReadiness(state)
+
+    try expect(state.decide(ntfsInput(media: 42)) == .dissent(scheduleMount: false), "the recorded media is refused")
+    try expect(state.decide(ntfsInput(media: 99)) == .dissent(scheduleMount: true), "other media on the same bsd is intercepted")
+}
+
+func testRefreshApprovalStateUsesCurrentIdentityForRecordsWithoutMedia() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: base) }
+    try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+    let volumes = NTFSMountedVolumesStore(directory: base.appendingPathComponent("volumes"))
+    try volumes.add(NTFSVolume(bsdName: "disk5s1", volumeName: "B", devicePath: "/dev/disk5s1",
+        mountPoint: "/Volumes/B", mountedAt: Date()))
+    let state = readyState()
+    let service = NTFSAutoMountService(
+        settingsStore: JSONAppSettingsStore(directory: base.appendingPathComponent("settings")),
+        helperClient: RecordingLocalDescriptorClient(), mountedVolumesStore: volumes,
+        commandRunner: RecordingCommandRunner(),
+        alertStore: AlertStore(directory: base.appendingPathComponent("alerts")),
+        logger: AutoVolumeLogger(directory: base.appendingPathComponent("logs")),
+        localFSKitAvailability: { true },
+        diskIdentity: { $0 == "disk5s1" ? 43 : nil },
+        isLiveReadWriteMount: { _ in true },
+        approvalState: state)
+    try service.refreshApprovalStateKeepingReadiness(state)
+
+    try expect(state.decide(ntfsInput("disk5s1", media: 43)) == .dissent(scheduleMount: false), "the current media of a FUSE-T record is refused")
+    try expect(state.decide(ntfsInput("disk5s1", media: 7)) == .dissent(scheduleMount: true), "other media is intercepted")
+}
+
+extension NTFSAutoMountService {
+    /// `refreshApprovalState` also recomputes readiness, which these fixtures leave off; re-arm it to see rule 3 alone.
+    func refreshApprovalStateKeepingReadiness(_ state: NTFSMountApprovalState) throws {
+        refreshApprovalState()
+        state.setInterceptionReady(true)
+    }
+}
+
+// I5: a failed hand-back mount is retried, with allow-once re-armed each time.
+final class ThrowingCommandRunner: CommandRunner {
+    var plans: [CommandPlan] = []
+    func run(_ plan: CommandPlan) throws -> CommandResult {
+        plans.append(plan)
+        throw NSError(domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: "spawn failed"])
+    }
+}
+
+private func restoreLogger() -> AutoVolumeLogger {
+    AutoVolumeLogger(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+}
+
+private let failedMount = CommandResult(exitCode: 1, stdout: "", stderr: "Volume failed to mount")
+
+func testSystemMountRestoreRetriesUntilSuccess() throws {
+    let runner = RecordingCommandRunner()
+    runner.queuedResults = [failedMount, failedMount]
+    var arms = 0
+    var sleeps: [TimeInterval] = []
+    var armsBeforeEachRun: [Int] = []
+    runner.onRun = { _ in armsBeforeEachRun.append(arms) }
+
+    let restored = NTFSSystemMountRestore.run(bsdName: "disk4s1", armAllowOnce: { arms += 1 },
+        commandRunner: runner, sleep: { sleeps.append($0) }, logger: restoreLogger(), failureContext: "test")
+
+    try expect(restored, "the third attempt succeeds")
+    try expect(runner.plans.map(\.arguments) == Array(repeating: ["mount", "disk4s1"], count: 3), "three attempts: \(runner.plans)")
+    try expect(arms == 3 && armsBeforeEachRun == [1, 2, 3], "allow-once re-armed before every attempt: \(armsBeforeEachRun)")
+    try expect(sleeps == [1, 1], "a 1 s pause between attempts only: \(sleeps)")
+}
+
+func testSystemMountRestoreStopsAfterThreeFailures() throws {
+    let runner = RecordingCommandRunner(result: failedMount)
+    var arms = 0
+    var sleeps = 0
+    let restored = NTFSSystemMountRestore.run(bsdName: "disk4s1", armAllowOnce: { arms += 1 },
+        commandRunner: runner, sleep: { _ in sleeps += 1 }, logger: restoreLogger(), failureContext: "test")
+    try expect(!restored, "every attempt failed")
+    try expect(runner.plans.count == 3 && arms == 3 && sleeps == 2, "stops after three: plans=\(runner.plans.count) arms=\(arms) sleeps=\(sleeps)")
+
+    let throwing = ThrowingCommandRunner()
+    let thrown = NTFSSystemMountRestore.run(bsdName: "disk4s1", armAllowOnce: {},
+        commandRunner: throwing, sleep: { _ in }, logger: restoreLogger(), failureContext: "test")
+    try expect(!thrown && throwing.plans.count == 3, "a throwing runner counts as a failed attempt: \(throwing.plans.count)")
+
+    let first = RecordingCommandRunner()
+    var firstSleeps = 0
+    _ = NTFSSystemMountRestore.run(bsdName: "disk4s1", armAllowOnce: {},
+        commandRunner: first, sleep: { _ in firstSleeps += 1 }, logger: restoreLogger(), failureContext: "test")
+    try expect(first.plans.count == 1 && firstSleeps == 0, "success on the first attempt neither retries nor sleeps")
+}
+
+func testQuitHandBackRetriesFailedSystemMount() throws {
+    let fixture = try QuitFixture(volumes: [QuitFixture.localDisk])
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    fixture.runner.queuedResults = [failedMount, failedMount]
+
+    let outcome = makeQuitCoordinator(fixture, QuitCallLog()).prepareQuit(reason: .quit)
+
+    try expect(outcome == .ready, "ready, got \(outcome)")
+    try expect(fixture.runner.plans.map(\.arguments) == Array(repeating: ["mount", "disk4s1"], count: 3),
+        "fails twice, then the third attempt hands the disk back: \(fixture.runner.plans)")
+}
+
+func testServiceRestoreRetriesFailedSystemMount() throws {
+    let fixture = try makeInterceptionFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    fixture.commandRunner.queuedResults = [failedMount, failedMount]
+    let service = try makeInterceptionService(fixture, settingOn: false)
+
+    service.handleInterceptedDisk(bsdName: "disk4s1", volumeName: "NTFSTest", mediaRegistryID: 42)
+
+    try expect(fixture.commandRunner.plans.map(\.arguments) == Array(repeating: ["mount", "disk4s1"], count: 3),
+        "fails twice, then the third attempt restores the system mount: \(fixture.commandRunner.plans)")
+    fixture.state.setInterceptionReady(true)
+    try expect(fixture.state.decide(ntfsInput()) == .approve, "the last attempt's allow-once is still armed")
+
+    let always = try makeInterceptionFixture()
+    defer { try? FileManager.default.removeItem(at: always.base) }
+    always.commandRunner.queuedResults = Array(repeating: failedMount, count: 5)
+    try makeInterceptionService(always, settingOn: false)
+        .handleInterceptedDisk(bsdName: "disk4s1", volumeName: "NTFSTest", mediaRegistryID: 42)
+    try expect(always.commandRunner.plans.count == 3, "a mount that keeps failing stops after three: \(always.commandRunner.plans.count)")
+}
+
+// I4: our leftover mount folder is removed before the disk goes back to the system.
+func testFailedLocalMountRemovesFolderBeforeRestore() throws {
+    let fixture = try makeInterceptionFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    var plansAtRemoval: Int?
+    fixture.helper.onSend = { request in
+        if request.action == .removeMountFolder { plansAtRemoval = fixture.commandRunner.plans.count }
+    }
+    let service = try makeInterceptionService(fixture, runner: { _, _, _, _ in
+        NTFSHelperResponse(success: false, message: "driver failed")
+    })
+
+    service.handleInterceptedDisk(bsdName: "disk4s1", volumeName: "A9NeverMountedVolume", mediaRegistryID: 42)
+
+    let removals = fixture.helper.sent.filter { $0.action == .removeMountFolder }
+    try expect(removals.map(\.mountPoint) == ["/Volumes/A9NeverMountedVolume"], "our folder removal is requested once: \(fixture.helper.sent)")
+    try expect(plansAtRemoval == 0, "the folder is removed before diskutil mount; plans before removal: \(String(describing: plansAtRemoval))")
+    let last = fixture.commandRunner.plans.last.map { [$0.executable] + $0.arguments }
+    try expect(last == ["/usr/sbin/diskutil", "mount", "disk4s1"], "the restore still runs although the removal reply failed")
+}
+
+func testSuccessfulLocalMountKeepsItsFolder() throws {
+    let fixture = try makeInterceptionFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.base) }
+    let service = try makeInterceptionService(fixture, runner: { _, _, _, _ in
+        NTFSHelperResponse(success: true, mountSource: "/dev/disk7s1")
+    })
+
+    service.handleInterceptedDisk(bsdName: "disk4s1", volumeName: "NTFSTest", mediaRegistryID: 42)
+
+    try expect(!fixture.helper.sent.contains { $0.action == .removeMountFolder }, "a live mount's folder is never removed: \(fixture.helper.sent)")
+}
+
+func testHelperValidatorChecksRemoveMountFolder() throws {
+    func check(_ mountPoint: String) -> String? {
+        NTFSHelperRequestValidator.validate(NTFSHelperRequest(action: .removeMountFolder, mountPoint: mountPoint))
+    }
+    try expect(check("/Volumes/NTFSTest") == nil, "a direct child of /Volumes is accepted")
+    try expect(check("/Volumes/a/b") != nil, "a nested path is rejected")
+    try expect(check("/Volumes/..") != nil, "parent traversal is rejected")
+    try expect(check("/Volumes/") != nil, "/Volumes itself is rejected")
+    try expect(check("/tmp/x") != nil, "a path outside /Volumes is rejected")
+}
+
+// M3: the local unmount source must match the whole string.
+func testHelperValidatorUnmountLocalRejectsTrailingNewline() throws {
+    let request = NTFSHelperRequest(action: .unmountLocal, mountPoint: "/Volumes/X", mountSource: "/dev/disk7s1\n")
+    try expect(NTFSHelperRequestValidator.validate(request) != nil, "a source with a trailing newline is rejected")
+    let valid = NTFSHelperRequest(action: .unmountLocal, mountPoint: "/Volumes/X", mountSource: "/dev/disk7s1")
+    try expect(NTFSHelperRequestValidator.validate(valid) == nil, "a plain partition source is accepted")
+}
+
+// M4: a volume label's control characters and newlines never reach a folder name.
+func testNTFSMountPointChooserReplacesControlCharacters() throws {
+    func chosen(_ name: String) -> String {
+        NTFSMountPointChooser.mountPoint(volumeName: name, bsdName: "disk4s1", isTaken: { _ in false })
+    }
+    try expect(chosen("a\nb") == "/Volumes/a_b", "an interior newline is replaced: \(chosen("a\nb"))")
+    try expect(chosen("x\u{07}y\u{7F}z") == "/Volumes/x_y_z", "BEL and DEL are replaced: \(chosen("x\u{07}y\u{7F}z"))")
+    try expect(chosen("t\tab") == "/Volumes/t_ab", "a tab is replaced: \(chosen("t\tab"))")
+    try expect(chosen("l\u{2028}s") == "/Volumes/l_s", "a Unicode line separator is replaced: \(chosen("l\u{2028}s"))")
+    try expect(chosen("\u{1}\u{2}").hasPrefix("/Volumes/__"), "a control-only label keeps no raw control: \(chosen("\u{1}\u{2}"))")
+    try expect(chosen("Fotos 👨‍👩‍👧 2024") == "/Volumes/Fotos 👨‍👩‍👧 2024", "ordinary Unicode, including joiners, is kept")
+}
+
+// I6: the unconfirmed message must not blame the background service.
+func testNTFSQuitUnconfirmedMessageIsNeutral() throws {
+    let english = L10n.t(.quitUnconfirmedMessage, args: [], in: .en)
+    try expect(english == "NetDiskMount couldn't confirm whether the NTFS disk is being read or written. If you quit anyway, the disk stays mounted read-write and no transfer is interrupted.",
+        "neutral English text: \(english)")
+    let chinese = L10n.t(.quitUnconfirmedMessage, args: [], in: .zh)
+    try expect(!chinese.contains("没有响应"), "the Chinese text no longer says the service didn't respond: \(chinese)")
+}
+
 let tests: [(String, () throws -> Void)] = [
+    ("NTFS live read-write mounts recognize both backends", testNTFSLiveReadWriteMountsRecognizesBothBackends),
+    ("NTFS service unmounts native duplicate of live FUSE-T mount", testNTFSAutoMountServiceUnmountsNativeDuplicateOfLiveFUSETMount),
+    ("NTFS service unmounts native duplicate of live local mount", testNTFSAutoMountServiceUnmountsNativeDuplicateOfLiveLocalMount),
+    ("NTFS service never unmounts its own local mount as duplicate", testNTFSAutoMountServiceNeverUnmountsItsOwnLocalMountAsDuplicate),
+    ("ModalAlertGuard lowers floating windows to normal", testModalAlertGuardLowersFloatingWindowsToNormal),
+    ("ModalAlertGuard restores floating level after alert", testModalAlertGuardRestoresFloatingLevelAfterAlert),
+    ("ModalAlertGuard leaves non-floating windows untouched", testModalAlertGuardLeavesNonFloatingWindowsUntouched),
+    ("ModalAlertGuard restore is one-shot", testModalAlertGuardRestoreIsOneShot),
+    ("ModalAlertGuard does not retain closed windows", testModalAlertGuardDoesNotRetainClosedWindows),
     ("NTFSDescriptorTransfer round trips one frame and owned fd", testNTFSDescriptorTransferRoundTripsOneByteAndOwnedFD),
     ("NTFSDescriptorTransfer rejects frame without fd", testNTFSDescriptorTransferRejectsFrameWithoutFD),
     ("NTFSDescriptorTransfer closes multiple rejected fds", testNTFSDescriptorTransferClosesBothFDsOnMultipleFDFrame),
@@ -3282,10 +5448,18 @@ let tests: [(String, () throws -> Void)] = [
     ("NTFSHelperRequestValidator accepts /Volumes path", testNTFSHelperRequestValidatorAcceptsMountPointUnderVolumes),
     ("NTFSHelperRequestValidator rejects mount without devicePath", testNTFSHelperRequestValidatorRejectsMountActionWithoutDevicePath),
     ("NTFSHelperRequestValidator rejects local preparation without devicePath", testNTFSHelperRequestValidatorRejectsLocalPreparationWithoutDevicePath),
+    ("NTFSHelperRequestValidator requires devicePath for intercepted preparation", testNTFSHelperValidatorRequiresDeviceForInterceptedPreparation),
+    ("NTFSHelperClient guards prepareLocalMount action before connecting", testNTFSHelperClientPrepareLocalMountGuardsActionBeforeConnecting),
+    ("NTFSHelperRequestValidator requires direct child of /Volumes for intercepted preparation", testNTFSHelperValidatorRequiresDirectChildOfVolumesForInterceptedPreparation),
+    ("NTFSHelperRequestValidator direct-child-of-/Volumes name", testNTFSHelperDirectChildOfVolumesName),
     ("NTFSLocalDevicePolicy rejects unsafe targets", testNTFSLocalDevicePolicyRejectsUnsafeTargets),
+    ("NTFSLocalDevicePolicy accepts unmounted external slice only", testNTFSLocalDevicePolicyAcceptsUnmountedExternalSliceOnly),
     ("NTFSLocalMountRunner uses inherited descriptor and FSKit", testNTFSLocalMountRunnerUsesInheritedDescriptorAndFSKit),
     ("NTFSLocalMount lookup requires exact mount point", testNTFSLocalMountLookupRequiresExactMountPoint),
     ("NTFSLocalMountRunner reports driver error", testNTFSLocalMountRunnerReportsDriverError),
+    ("NTFSLocalMountRunner flags hibernated driver exit", testNTFSLocalMountRunnerFlagsHibernatedDriverExit),
+    ("NTFSLocalMountRunner does not flag open failure as hibernated", testNTFSLocalMountRunnerDoesNotFlagOpenFailureAsHibernated),
+    ("NTFSHelperResponse decodes without hibernation field", testNTFSHelperResponseDecodesWithoutHibernationField),
     ("NTFSHelperRequestValidator accepts checkFullDiskAccess without mountPoint", testNTFSHelperRequestValidatorAcceptsCheckFullDiskAccessWithoutMountPoint),
     ("NTFSHelper local unmount requires recorded source", testNTFSHelperLocalUnmountRequiresRecordedSource),
     ("NTFSHelperRequest checkFullDiskAccess wire round trip", testNTFSHelperRequestCheckFullDiskAccessRoundTripsThroughJSON),
@@ -3334,7 +5508,8 @@ let tests: [(String, () throws -> Void)] = [
     ("NTFSAutoMountService contains unclaimed restored writer", testNTFSAutoMountServiceContainsUnclaimedRestoredWriter),
     ("NTFSAutoMountService contains source-missing intent", testNTFSAutoMountServiceContainsSourceMissingIntent),
     ("NTFSAutoMountService rejects reused BSD name", testNTFSAutoMountServiceRejectsReusedBSDName),
-    ("NTFSAutoMountService records informational alert when recovered from hibernation", testNTFSAutoMountServiceRecordsInformationalAlertWhenRecoveredFromHibernation),
+    ("NTFSAutoMountService records hibernation notice instead of failure", testNTFSAutoMountServiceRecordsHibernationNoticeInsteadOfFailure),
+    ("NTFSAutoMountService local path records hibernation notice", testNTFSAutoMountServiceLocalPathRecordsHibernationNotice),
     ("NTFSAutoMountService does not record volume when helper mount fails", testNTFSAutoMountServiceDoesNotRecordVolumeWhenHelperMountFails),
     ("NTFSAutoMountService does not retry failed volume until disk disappears", testNTFSAutoMountServiceDoesNotRetryFailedVolumeUntilDiskDisappears),
     ("NTFSAutoMountService records alert and skips helper when install fails", testNTFSAutoMountServiceRecordsAlertAndSkipsHelperWhenInstallFails),
@@ -3369,7 +5544,107 @@ let tests: [(String, () throws -> Void)] = [
     ("AppSettings.updating can change language directly", testAppSettingsUpdatingCanChangeLanguageDirectly),
     ("localizationFolderCandidates for each resolved language", testLocalizationFolderCandidatesForEachResolvedLanguage),
     ("ManagedMountPoints uses backing directory for SMB with subpath", testManagedMountPointsUsesBackingDirectoryForSMBWithSubpath),
-    ("ManagedMountPoints uses live mount table for WebDAV", testManagedMountPointsUsesLiveMountTableForWebDAV)
+    ("ManagedMountPoints uses live mount table for WebDAV", testManagedMountPointsUsesLiveMountTableForWebDAV),
+    ("NTFSDiskClassifier recognizes both of our backends", testNTFSDiskClassifierRecognizesBothOfOurBackends),
+    ("NTFSMountPointChooser sanitizes and avoids collisions", testNTFSMountPointChooserSanitizesAndAvoidsCollisions),
+    ("Approval dissents and schedules eligible NTFS", testApprovalDissentsAndSchedulesEligibleNTFS),
+    ("Approval does not schedule twice while pending", testApprovalDoesNotScheduleTwiceWhilePending),
+    ("Approval allow-once approves exactly once", testApprovalAllowOnceApprovesExactlyOnce),
+    ("Approval allow-once requires same media", testApprovalAllowOnceRequiresSameMedia),
+    ("Approval allow-once expires", testApprovalAllowOnceExpires),
+    ("Approval disk disappeared clears allow-once", testApprovalDiskDisappearedClearsAllowOnce),
+    ("Approval approves our own driver disk", testApprovalApprovesOurOwnDriverDisk),
+    ("Approval dissents without mount when read-write active", testApprovalDissentsWithoutMountWhenReadWriteActive),
+    ("Approval approves when session inactive, quitting or exiting", testApprovalApprovesWhenSessionInactiveQuittingOrExiting),
+    ("Approval approves when not ready, non-NTFS, unsafe or failed", testApprovalApprovesWhenNotReadyNonNTFSUnsafeOrFailed),
+    ("Intercepted disk mounts at chosen point with intercepted action", testInterceptedDiskMountsAtChosenPointWithInterceptedAction),
+    ("Intercepted disk failure allows once then restores system mount", testInterceptedDiskFailureAllowsOnceThenRestoresSystemMount),
+    ("Intercepted disk success clears stale failure notice", testInterceptedDiskSuccessClearsStaleFailureNotice),
+    ("Existing path restore also allows once", testExistingPathRestoreAlsoAllowsOnce),
+    ("Refresh approval state marks live mount active", testRefreshApprovalStateMarksLiveMountActive),
+    ("Exiting disk is not remounted read-write", testExitingDiskIsNotRemountedReadWrite),
+    ("Intercepted early guards allow once and restore", testInterceptedEarlyGuardsAllowOnceAndRestore),
+    ("Restore falls back to disk identity for allow-once", testRestoreFallsBackToDiskIdentityForAllowOnce),
+    ("Early guard restore is approved even when media differs", testEarlyGuardRestoreIsApprovedEvenWhenMediaDiffers),
+    ("Intercepted failure releases claim before restore", testInterceptedFailureReleasesClaimBeforeRestore),
+    ("Refresh approval state computes interception readiness", testRefreshApprovalStateComputesInterceptionReadiness),
+    ("NTFS busy processes parse lsof field output", testNTFSBusyProcessesParsesLsofFieldOutput),
+    ("NTFS busy process filter hides Spotlight and FSEvents", testNTFSBusyProcessFilterHidesSpotlightAndFSEvents),
+    ("NTFS busy processes display lines fold overflow", testNTFSBusyProcessesDisplayLinesFoldsOverflow),
+    ("Graceful unmount plan never forces", testGracefulUnmountPlanNeverForces),
+    ("Open files plan uses field output", testOpenFilesPlanUsesFieldOutput),
+    ("Helper validator checks quit actions", testHelperValidatorChecksQuitActions),
+    ("List open files response never reports unconfirmed idle", testListOpenFilesResponseNeverReportsUnconfirmedIdle),
+    ("Helper response busy processes round trip", testHelperResponseBusyProcessesRoundTripAndDecodesWithoutField),
+    ("Helper client decodes reply larger than one read", testHelperClientDecodesReplyLargerThanOneRead),
+    ("Helper client rejects oversized reply", testHelperClientRejectsOversizedReply),
+    ("NTFS quit coordinator ready unmounts and hands back", testNTFSQuitCoordinatorReadyUnmountsAndHandsBack),
+    ("NTFS quit coordinator busy touches nothing", testNTFSQuitCoordinatorBusyTouchesNothing),
+    ("NTFS quit coordinator busy lists every busy volume", testNTFSQuitCoordinatorBusyListsEveryBusyVolume),
+    ("NTFS quit coordinator ignores Spotlight only", testNTFSQuitCoordinatorIgnoresSpotlightOnly),
+    ("NTFS quit coordinator treats listing failure as unconfirmed", testNTFSQuitCoordinatorTreatsListingFailureAsUnconfirmed),
+    ("NTFS quit coordinator treats missing process list as unconfirmed", testNTFSQuitCoordinatorTreatsMissingProcessListAsUnconfirmed),
+    ("NTFS quit coordinator unreadable store is unconfirmed", testNTFSQuitCoordinatorUnreadableStoreIsUnconfirmed),
+    ("NTFS quit coordinator skips volumes that are not live", testNTFSQuitCoordinatorSkipsVolumesThatAreNotLive),
+    ("NTFS quit coordinator race keeps handed-back disk read-only", testNTFSQuitCoordinatorRaceKeepsHandedBackDiskReadOnly),
+    ("NTFS quit coordinator race reports re-listed processes", testNTFSQuitCoordinatorRaceReportsRelistedProcesses),
+    ("NTFS quit coordinator cancel remounts handed-back disks", testNTFSQuitCoordinatorCancelRemountsHandedBackDisks),
+    ("NTFS quit coordinator restore failure still ready", testNTFSQuitCoordinatorRestoreFailureStillReady),
+    ("NTFS quit coordinator no mounts is ready", testNTFSQuitCoordinatorNoMountsIsReady),
+    ("NTFS quit outcome Codable round trip", testNTFSQuitOutcomeCodableRoundTrip),
+    ("NTFS approval removes one read-write active disk", testNTFSMountApprovalRemoveReadWriteActive),
+    ("NTFS quit coordinator hands back FUSE-T disk without recorded media", testNTFSQuitCoordinatorHandsBackFUSETDiskWithoutRecordedMedia),
+    ("NTFS quit coordinator resolves missing local mount source", testNTFSQuitCoordinatorResolvesMissingLocalMountSource),
+    ("NTFS quit coordinator unknown local mount source is unconfirmed", testNTFSQuitCoordinatorUnknownLocalMountSourceIsUnconfirmed),
+    ("NTFS quit coordinator hands back disk when unmount reply is lost", testNTFSQuitCoordinatorHandsBackDiskWhenUnmountReplyIsLost),
+    ("NTFS quit channel round trip", testNTFSQuitChannelRoundTrip),
+    ("NTFS quit channel client returns nil quickly when no server", testNTFSQuitChannelClientReturnsNilQuicklyWhenNoServer),
+    ("NTFS quit channel client times out", testNTFSQuitChannelClientTimesOut),
+    ("NTFS quit channel default path fits socket limit", testNTFSQuitChannelDefaultPathFitsSocketLimit),
+    ("NTFS quit channel survives client that left while queued", testNTFSQuitChannelSurvivesClientThatLeftWhileQueued),
+    ("NTFS quit channel stop returns while handler runs", testNTFSQuitChannelStopReturnsWhileHandlerRuns),
+    ("NTFS quit channel stop is idempotent and removes file", testNTFSQuitChannelStopIsIdempotentAndRemovesFile),
+    ("NTFS quit channel start refuses regular file", testNTFSQuitChannelStartRefusesRegularFile),
+    ("NTFS quit channel start refuses symlink", testNTFSQuitChannelStartRefusesSymlink),
+    ("NTFS quit channel start replaces stale own socket", testNTFSQuitChannelStartReplacesStaleOwnSocket),
+    ("NTFS quit channel start refuses running server", testNTFSQuitChannelStartRefusesRunningServer),
+    ("NTFS quit channel client returns nil quickly when refused", testNTFSQuitChannelClientReturnsNilQuicklyWhenRefused),
+    ("NTFS quit channel client accepts infinite timeout", testNTFSQuitChannelClientAcceptsInfiniteTimeout),
+    ("NTFS quit channel server survives garbage request", testNTFSQuitChannelServerSurvivesGarbageRequest),
+    ("NTFS quit channel server survives oversized request", testNTFSQuitChannelServerSurvivesOversizedRequest),
+    ("NTFS quit channel server survives request without newline", testNTFSQuitChannelServerSurvivesRequestWithoutNewline),
+    ("NTFS quit channel client enforces total deadline", testNTFSQuitChannelClientEnforcesTotalDeadline),
+    ("NTFS quit channel mkdir failure reports POSIX error", testNTFSQuitChannelMkdirFailureReportsPOSIXError),
+    ("NTFS quit prompt nil when ready", testNTFSQuitPromptNilWhenReady),
+    ("NTFS quit prompt busy lists processes", testNTFSQuitPromptBusyListsProcesses),
+    ("NTFS quit prompt busy folds long lists", testNTFSQuitPromptBusyFoldsLongLists),
+    ("NTFS quit prompt unconfirmed offers quit anyway", testNTFSQuitPromptUnconfirmedOffersQuitAnyway),
+    ("NTFS quit prompt busy without processes offers quit anyway", testNTFSQuitPromptBusyWithoutProcessesOffersQuitAnyway),
+    ("NTFS quit prompt busy with named process offers no quit anyway", testNTFSQuitPromptBusyWithNamedProcessOffersNoQuitAnyway),
+    ("NTFS quit prompt quoted button matches label", testNTFSQuitPromptQuotedButtonMatchesLabel),
+    ("NTFS quit approval is one shot and expires", testNTFSQuitApprovalIsOneShotAndExpires),
+    ("NTFS quit prompt truncates long names", testNTFSQuitPromptTruncatesLongNames),
+    ("NTFS quit prompt joins multiple volumes", testNTFSQuitPromptJoinsMultipleVolumes),
+    ("NTFS quit preflight treats unreadable store as maybe live", testNTFSQuitPreflightTreatsUnreadableStoreAsMaybeLive),
+    ("final: approval allows takeover only in active session without quit", testApprovalAllowsReadWriteTakeoverOnlyInActiveSessionWithoutQuit),
+    ("final: path 2 skips takeover while quitting or session inactive", testPathTwoSkipsTakeoverWhileQuittingOrSessionInactive),
+    ("final: path 2 still removes native duplicate while quitting", testPathTwoStillRemovesNativeDuplicateWhileQuitting),
+    ("final: intercepted disk given back when session inactive or quitting", testInterceptedDiskIsGivenBackWhenSessionInactiveOrQuitting),
+    ("final: intercepted disk given back when App session has ended", testInterceptedDiskIsGivenBackWhenAppSessionHasEnded),
+    ("final: approval quittingSince tracks the start of the quit", testApprovalQuittingSinceTracksTheStartOfTheQuit),
+    ("final: approval read-write active matches media", testApprovalReadWriteActiveMatchesMedia),
+    ("final: refresh approval state records media of live mounts", testRefreshApprovalStateRecordsMediaOfLiveMounts),
+    ("final: refresh approval state uses current identity for records without media", testRefreshApprovalStateUsesCurrentIdentityForRecordsWithoutMedia),
+    ("final: system mount restore retries until success", testSystemMountRestoreRetriesUntilSuccess),
+    ("final: system mount restore stops after three failures", testSystemMountRestoreStopsAfterThreeFailures),
+    ("final: quit hand-back retries failed system mount", testQuitHandBackRetriesFailedSystemMount),
+    ("final: service restore retries failed system mount", testServiceRestoreRetriesFailedSystemMount),
+    ("final: failed local mount removes folder before restore", testFailedLocalMountRemovesFolderBeforeRestore),
+    ("final: successful local mount keeps its folder", testSuccessfulLocalMountKeepsItsFolder),
+    ("final: helper validator checks removeMountFolder", testHelperValidatorChecksRemoveMountFolder),
+    ("final: helper validator unmountLocal rejects trailing newline", testHelperValidatorUnmountLocalRejectsTrailingNewline),
+    ("final: mount point chooser replaces control characters", testNTFSMountPointChooserReplacesControlCharacters),
+    ("final: quit unconfirmed message is neutral", testNTFSQuitUnconfirmedMessageIsNeutral),
 ]
 
 do {

@@ -131,6 +131,8 @@ SHARED_SOURCES=(
   Sources/AutoVolumeShared/NTFSDescriptorTransfer.swift \
   Sources/AutoVolumeShared/NTFSLocalDevicePolicy.swift \
   Sources/AutoVolumeShared/NTFSLocalMountRunner.swift \
+  Sources/AutoVolumeShared/NTFSLiveReadWriteMounts.swift \
+  Sources/AutoVolumeShared/NTFSBusyProcesses.swift \
   Sources/AutoVolumeShared/FullDiskAccessChecker.swift \
   Sources/AutoVolumeShared/NTFSRemountDebouncer.swift \
   Sources/AutoVolumeShared/NTFSAutoMountService.swift \
@@ -138,8 +140,14 @@ SHARED_SOURCES=(
   Sources/AutoVolumeShared/NetworkPathFilter.swift \
   Sources/AutoVolumeShared/StatusTransitionTracker.swift \
   Sources/AutoVolumeShared/MountPointRules.swift \
+  Sources/AutoVolumeShared/NTFSMountPointChooser.swift \
+  Sources/AutoVolumeShared/NTFSMountApproval.swift \
+  Sources/AutoVolumeShared/NTFSQuitCoordinator.swift \
+  Sources/AutoVolumeShared/NTFSQuitChannel.swift \
+  Sources/AutoVolumeShared/NTFSQuitPrompt.swift \
   Sources/AutoVolumeShared/UpdateFeeds.swift \
-  Sources/AutoVolumeShared/NFSExports.swift
+  Sources/AutoVolumeShared/NFSExports.swift \
+  Sources/AutoVolumeShared/ModalAlertWindowLevelGuard.swift
 )
 
 swiftc \
@@ -225,6 +233,8 @@ swiftc \
   Sources/AutoVolumeApp/MainThreadStallWatchdog.swift \
   Sources/AutoVolumeApp/StatusBarController.swift \
   Sources/AutoVolumeApp/UpdateService.swift \
+  Sources/AutoVolumeApp/ModalAlertLayering.swift \
+  Sources/AutoVolumeApp/NTFSQuitFlow.swift \
   Sources/AutoVolumeApp/LaunchAgentInstaller.swift \
   Sources/AutoVolumeApp/AppViewModel.swift \
   Sources/AutoVolumeApp/ContentView.swift \

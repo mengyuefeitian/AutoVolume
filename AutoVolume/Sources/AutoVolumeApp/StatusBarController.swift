@@ -159,8 +159,7 @@ final class StatusBarController: NSObject {
                     alert.messageText = failureTitle
                     alert.informativeText = error.localizedDescription
                     alert.addButton(withTitle: okTitle)
-                    NSApp.activate(ignoringOtherApps: true)
-                    alert.runModal()
+                    ModalAlertLayering.runModal(alert)
                 }
             }
         }
@@ -182,7 +181,8 @@ final class StatusBarController: NSObject {
 
     @objc private func quit() {
         AutoVolumeLogger.shared.info("Quit requested from status menu")
-        LaunchAgentInstaller.stop()
+        // The session file is removed in applicationWillTerminate, once the quit is committed;
+        // removing it here would orphan the Agent if the NTFS quit check keeps the App running.
         NSApp.terminate(nil)
     }
 }

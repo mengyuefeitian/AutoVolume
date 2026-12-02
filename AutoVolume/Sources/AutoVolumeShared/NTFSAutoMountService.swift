@@ -66,6 +66,13 @@ public final class NTFSAutoMountService {
     private let releaseLocalDisk: (String) -> Void
     private let localMountSource: (String) -> String?
     private let diskIdentity: (String) -> UInt64?
+    private let isLiveReadWriteMount: (NTFSVolume) -> Bool
+    /// Shared with the DiskArbitration approval callback (its own queue); it locks internally.
+    private let approvalState: NTFSMountApprovalState?
+    private let isPathTaken: (String) -> Bool
+    /// Fresh check that the App still runs; `approvalState`'s session flag is only refreshed once a minute.
+    private let isAppSessionActive: () -> Bool
+    private let sleep: (TimeInterval) -> Void
     /// Once true, `installPlan` is never re-run for the remainder of this instance's
     /// lifetime (this is an in-memory, instance-scoped flag; it does not persist across
     /// Agent restarts — an accepted scoping tradeoff).
@@ -73,10 +80,6 @@ public final class NTFSAutoMountService {
     /// Deterministic per-bsdName alert IDs for mount-failure alerts, so a failure on one
     /// device doesn't clobber the onboarding alert or another device's failure alert.
     private var mountFailureAlertIDs: [String: UUID] = [:]
-    /// Same purpose as `mountFailureAlertIDs`, for the hibernation-recovered notice — kept as a
-    /// separate dictionary/ID space so a device's hibernation notice can't collide with (and get
-    /// silently replaced by) a mount-failure alert for that same device, or vice versa.
-    private var hibernationRecoveredAlertIDs: [String: UUID] = [:]
     /// bsdNames whose read-write mount attempt failed this session. `CheckScheduler`-style
     /// debouncing (`NTFSRemountDebouncer`) only limits how *often* we retry — it doesn't stop
     /// retrying, so once a volume enters a genuinely stuck failure state, every subsequent
@@ -118,7 +121,12 @@ public final class NTFSAutoMountService {
         localMountSource: @escaping (String) -> String? = {
             NTFSLocalMountRunner.localMountSource(at: $0, ownedBy: getuid())
         },
-        diskIdentity: @escaping (String) -> UInt64? = { NTFSPhysicalIdentity.registryID(for: $0) }
+        diskIdentity: @escaping (String) -> UInt64? = { NTFSPhysicalIdentity.registryID(for: $0) },
+        isLiveReadWriteMount: @escaping (NTFSVolume) -> Bool = { NTFSLiveReadWriteMounts.isLive($0) },
+        approvalState: NTFSMountApprovalState? = nil,
+        isPathTaken: @escaping (String) -> Bool = { var s = stat(); return lstat($0, &s) == 0 },
+        isAppSessionActive: @escaping () -> Bool = { true },
+        sleep: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
     ) {
         self.settingsStore = settingsStore
         self.driverInstaller = driverInstaller
@@ -136,6 +144,25 @@ public final class NTFSAutoMountService {
         self.releaseLocalDisk = releaseLocalDisk
         self.localMountSource = localMountSource
         self.diskIdentity = diskIdentity
+        self.isLiveReadWriteMount = isLiveReadWriteMount
+        self.approvalState = approvalState
+        self.isPathTaken = isPathTaken
+        self.isAppSessionActive = isAppSessionActive
+        self.sleep = sleep
+    }
+
+    private func unmountNativeDuplicate(at mountPoint: String, bsdName: String) {
+        let plan = CommandPlan(executable: "/usr/sbin/diskutil", arguments: ["unmount", mountPoint])
+        do {
+            let result = try commandRunner.run(plan)
+            if result.exitCode == 0 {
+                logger.info("Unmounted native duplicate of \(bsdName) at \(mountPoint)")
+            } else {
+                logger.warning("Could not unmount native duplicate of \(bsdName) at \(mountPoint): exitCode=\(result.exitCode) stderr=\(CommandResult.redacted(result.stderr))")
+            }
+        } catch {
+            logger.warning("Could not unmount native duplicate of \(bsdName) at \(mountPoint): \(error.localizedDescription)")
+        }
     }
 
     public func handleDiskEligibleForReadWrite(
@@ -146,6 +173,11 @@ public final class NTFSAutoMountService {
         filesystemPersonality: String?,
         mountedFileSystemName: String?
     ) {
+        if approvalState?.isExiting(bsdName) == true {
+            // Spec 6.5 point 6: a disk being released on exit stays read-only.
+            logger.info("NTFS disk bsd=\(bsdName) is exiting read-write mode, keeping it read-only")
+            return
+        }
         let useLocalFSKit = localFSKitAvailability?() ?? self.useLocalFSKit
         guard NTFSDiskClassifier.isNTFSFileSystem(personality: filesystemPersonality) else { return }
         guard !NTFSDiskClassifier.isOwnedByOurDriver(mountedFileSystemName: mountedFileSystemName) else {
@@ -153,9 +185,18 @@ public final class NTFSAutoMountService {
             return
         }
         if let prior = (try? mountedVolumesStore.load())?.first(where: { $0.bsdName == bsdName }),
-           prior.backend == .macFUSELocal,
-           NTFSLocalMountRunner.isLocalFSKitMount(at: prior.mountPoint) {
-            logger.warning("NTFS local mount remains at \(prior.mountPoint); refusing a duplicate mount for \(bsdName)")
+           isLiveReadWriteMount(prior) {
+            logger.warning("NTFS read-write mount remains at \(prior.mountPoint); refusing a duplicate mount for \(bsdName)")
+            // macOS can re-mount the partition natively (read-only, e.g. "NTFSTest 1") after a
+            // wake while our read-write mount is live. Drop that second copy so Finder shows one.
+            if mountPoint != prior.mountPoint {
+                unmountNativeDuplicate(at: mountPoint, bsdName: bsdName)
+            }
+            return
+        }
+        if approvalState?.allowsReadWriteTakeover == false {
+            // Rule 4: never take a disk read-write after or during a quit; it stays read-only.
+            logger.info("NTFS disk bsd=\(bsdName) stays read-only: the App session is inactive or quitting")
             return
         }
         guard !failedBsdNames.contains(bsdName) else {
@@ -224,110 +265,9 @@ public final class NTFSAutoMountService {
         }
 
         if useLocalFSKit {
-            guard let mediaRegistryID = diskIdentity(bsdName) else {
-                logger.error("Could not identify NTFS media \(bsdName); refusing local write mount")
-                return
-            }
-            guard claimLocalDisk(bsdName, mediaRegistryID) else {
-                failedBsdNames.insert(bsdName)
-                logger.warning("NTFS local mount could not claim disk \(bsdName)")
-                try? alertStore.record(volumeID: mountFailureAlertID(for: bsdName),
-                    volumeName: volumeName, key: .alertNTFSMountFailed,
-                    args: [volumeName, "Could not reserve the disk for local mounting"])
-                return
-            }
-            var claimHeld = true
-            defer { if claimHeld { releaseLocalDisk(bsdName) } }
-            guard diskIdentity(bsdName) == mediaRegistryID else {
-                logger.error("NTFS media \(bsdName) changed during disk claim")
-                return
-            }
-            // Persist the recovery identity *before* a writer can start. If
-            // storage is unavailable, do not start the driver at all.
-            let intent = NTFSVolume(bsdName: bsdName, volumeName: volumeName,
-                devicePath: devicePath, mountPoint: mountPoint, mountedAt: Date(),
-                backend: .macFUSELocal, mediaRegistryID: mediaRegistryID)
-            do {
-                try mountedVolumesStore.add(intent)
-            } catch {
-                logger.error("NTFS local mount intent could not be saved: \(error.localizedDescription)")
-                try? alertStore.record(volumeID: mountFailureAlertID(for: bsdName),
-                    volumeName: volumeName, key: .alertNTFSMountFailed,
-                    args: [volumeName, "Could not save disk recovery information"])
-                return
-            }
-            logger.info("NTFS local FSKit preparation started: device=\(devicePath) -> mountPoint=\(mountPoint)")
-            let prepareRequest = NTFSHelperRequest(action: .prepareLocalMount,
-                devicePath: devicePath, mountPoint: mountPoint, volumeName: volumeName,
-                expectedMediaRegistryID: mediaRegistryID)
-            var prepared = helperClient.prepareLocalMount(prepareRequest)
-            if !wasFullyInstalled && prepared.0.message.contains("could not connect") {
-                // The installer can return before the new daemon starts listening.
-                for _ in 0..<5 {
-                    Thread.sleep(forTimeInterval: 0.5)
-                    prepared = helperClient.prepareLocalMount(prepareRequest)
-                    if prepared.0.success || !prepared.0.message.contains("could not connect") { break }
-                }
-            }
-            let (preparation, descriptor) = prepared
-            var localResponse = preparation
-            if preparation.success, let descriptor {
-                localResponse = localMountRunner(descriptor, NTFSDriverPaths.localNTFS3GPath,
-                                                 mountPoint, volumeName)
-                close(descriptor)
-            } else if preparation.success {
-                localResponse = NTFSHelperResponse(success: false, message: "No NTFS device descriptor received")
-            }
-            if localResponse.success && localResponse.mountSource == nil {
-                localResponse = NTFSHelperResponse(success: false,
-                    message: NTFSLocalMountRunner.unconfirmedMountMessage)
-            }
-            if localResponse.success, let source = localResponse.mountSource {
-                let volume = NTFSVolume(bsdName: bsdName, volumeName: volumeName,
-                    devicePath: devicePath, mountPoint: mountPoint, mountedAt: Date(),
-                    backend: .macFUSELocal, mountSource: source,
-                    mediaRegistryID: mediaRegistryID)
-                do {
-                    try mountedVolumesStore.add(volume)
-                } catch {
-                    // A live writer must remain claimed even if its record cannot
-                    // be persisted. Releasing here could permit a native mount.
-                    claimHeld = false
-                    retainedLocalClaims[bsdName] = RetainedLocalClaim(
-                        mountPoint: mountPoint, mediaRegistryID: mediaRegistryID,
-                        source: source)
-                    logger.error("NTFS local mount record could not be saved: \(error.localizedDescription)")
-                    return
-                }
-                claimHeld = false // Keep the DA claim until this mount is gone.
-                try? alertStore.resolve(volumeID: Self.onboardingAlertID)
-                logger.info("NTFS local FSKit mount succeeded: \(devicePath) -> \(mountPoint)")
-            } else {
-                failedBsdNames.insert(bsdName)
-                logger.warning("NTFS local FSKit mount failed: \(CommandResult.redacted(localResponse.message))")
-                try? alertStore.record(volumeID: mountFailureAlertID(for: bsdName),
-                    volumeName: volumeName, key: .alertNTFSMountFailed,
-                    args: [volumeName, localResponse.message])
-                if localResponse.message.hasPrefix(NTFSLocalMountRunner.unkillableDriverMessage) ||
-                   localResponse.message.hasPrefix(NTFSLocalMountRunner.unconfirmedMountMessage) ||
-                   localResponse.message.hasPrefix(NTFSLocalMountRunner.timedOutDriverMessage) ||
-                   NTFSLocalMountRunner.isLocalFSKitMount(at: mountPoint) {
-                    // The driver may still own the partition. Do not expose it
-                    // through the native NTFS driver at the same time.
-                    claimHeld = false
-                    retainedLocalClaims[bsdName] = RetainedLocalClaim(
-                        mountPoint: mountPoint, mediaRegistryID: mediaRegistryID,
-                        source: localMountSource(mountPoint))
-                    logger.warning("NTFS disk \(bsdName) remains claimed until its local mount is gone")
-                    return
-                }
-                try? mountedVolumesStore.remove(bsdName: bsdName)
-                releaseLocalDisk(bsdName)
-                claimHeld = false
-                if !NTFSLocalMountRunner.isLocalFSKitMount(at: mountPoint) {
-                    _ = try? commandRunner.run(CommandPlan(executable: "/usr/sbin/diskutil", arguments: ["mount", bsdName]))
-                }
-            }
+            _ = mountLocally(bsdName: bsdName, devicePath: devicePath, volumeName: volumeName,
+                mountPoint: mountPoint, intercepted: false, knownMediaRegistryID: nil,
+                retryHelperStartup: !wasFullyInstalled)
             return
         }
 
@@ -349,33 +289,170 @@ public final class NTFSAutoMountService {
         logger.info("NTFS helper response: \(response.success ? "success" : "failure") message=\(CommandResult.redacted(response.message)) duration_ms=\(responseDurationMs)")
 
         guard response.success else {
-            failedBsdNames.insert(bsdName)
-            try? alertStore.record(
-                volumeID: mountFailureAlertID(for: bsdName),
-                volumeName: volumeName,
-                key: .alertNTFSMountFailed,
-                args: [volumeName, response.message]
-            )
-            _ = try? commandRunner.run(CommandPlan(executable: "/usr/sbin/diskutil", arguments: ["mount", bsdName]))
+            markMountFailed(bsdName)
+            recordMountFailure(response, bsdName: bsdName, volumeName: volumeName)
+            restoreSystemMount(bsdName: bsdName, mediaRegistryID: nil)
             return
         }
 
         try? mountedVolumesStore.add(NTFSVolume(bsdName: bsdName, volumeName: volumeName, devicePath: devicePath, mountPoint: mountPoint, mountedAt: Date()))
         logger.info("NTFS volume recorded bsd=\(bsdName) name=\(volumeName) path=\(mountPoint)")
         try? alertStore.resolve(volumeID: Self.onboardingAlertID)
+        resolveMountFailureAlert(for: bsdName)
+        refreshApprovalState()
+    }
 
-        if response.recoveredFromHibernation {
-            // Informational, not a failure: the mount succeeded, but only after the helper
-            // discarded a Windows hibernation/Fast-Startup session to do it (see
-            // `NTFSMountFailureClassifier`). Surfacing this — rather than mounting silently —
-            // matters because it discarded whatever unsaved Windows session state existed.
-            logger.warning("NTFS volume bsd=\(bsdName) name=\(volumeName) recovered from Windows hibernation state to mount read-write")
-            try? alertStore.record(
-                volumeID: hibernationRecoveredAlertID(for: bsdName),
-                volumeName: volumeName,
-                key: .alertNTFSHibernationRecovered,
-                args: [volumeName]
-            )
+    /// The Agent refused the system mount of this disk, so it is not mounted anywhere.
+    /// Mount it read-write ourselves, or give it back to the system read-only.
+    public func handleInterceptedDisk(bsdName: String, volumeName: String, mediaRegistryID: UInt64?) {
+        defer { approvalState?.finishMountAttempt(bsdName: bsdName) }
+        if let reason = takeoverBlocker() {
+            // Rule 4: not a mount failure, so the disk is not marked failed and a later session intercepts it again.
+            logger.info("NTFS disk bsd=\(bsdName) was intercepted but \(reason); restoring the system mount")
+            restoreSystemMount(bsdName: bsdName, mediaRegistryID: mediaRegistryID)
+            return
+        }
+        if let reason = interceptedMountBlocker() {
+            logger.info("NTFS disk bsd=\(bsdName) was intercepted but \(reason); restoring the system mount")
+            // Readiness was stale-true, which is why this disk was intercepted. Turn it off before
+            // the restore, so the approval callback approves the mount even if its media ID differs
+            // from the allow-once entry, and does not intercept the next disk either.
+            refreshApprovalState()
+            restoreSystemMount(bsdName: bsdName, mediaRegistryID: mediaRegistryID)
+            return
+        }
+        let mountPoint = NTFSMountPointChooser.mountPoint(volumeName: volumeName, bsdName: bsdName, isTaken: isPathTaken)
+        let outcome = mountLocally(bsdName: bsdName, devicePath: "/dev/\(bsdName)", volumeName: volumeName,
+            mountPoint: mountPoint, intercepted: true, knownMediaRegistryID: mediaRegistryID,
+            retryHelperStartup: false)
+        if outcome == .notStarted {
+            // The claim is released by now, so the system can mount the disk again.
+            markMountFailed(bsdName)
+            restoreSystemMount(bsdName: bsdName, mediaRegistryID: mediaRegistryID)
+        }
+    }
+
+    private enum LocalMountOutcome {
+        case mounted
+        /// The driver never started and the disk claim is released; nothing was changed on disk.
+        case notStarted
+        /// The attempt failed or its outcome is uncertain, and that has already been dealt with.
+        case handled
+    }
+
+    /// Shared local FSKit mount body for both a disk the system mounted (`intercepted: false`)
+    /// and one the Agent intercepted before the system could mount it (`intercepted: true`).
+    private func mountLocally(bsdName: String, devicePath: String, volumeName: String,
+                              mountPoint: String, intercepted: Bool,
+                              knownMediaRegistryID: UInt64?,
+                              retryHelperStartup: Bool) -> LocalMountOutcome {
+        guard let mediaRegistryID = knownMediaRegistryID ?? diskIdentity(bsdName) else {
+            logger.error("Could not identify NTFS media \(bsdName); refusing local write mount")
+            return .notStarted
+        }
+        guard claimLocalDisk(bsdName, mediaRegistryID) else {
+            markMountFailed(bsdName)
+            logger.warning("NTFS local mount could not claim disk \(bsdName)")
+            try? alertStore.record(volumeID: mountFailureAlertID(for: bsdName),
+                volumeName: volumeName, key: .alertNTFSMountFailed,
+                args: [volumeName, "Could not reserve the disk for local mounting"])
+            return .notStarted
+        }
+        var claimHeld = true
+        defer { if claimHeld { releaseLocalDisk(bsdName) } }
+        guard diskIdentity(bsdName) == mediaRegistryID else {
+            logger.error("NTFS media \(bsdName) changed during disk claim")
+            return .notStarted
+        }
+        // Persist the recovery identity *before* a writer can start. If
+        // storage is unavailable, do not start the driver at all.
+        let intent = NTFSVolume(bsdName: bsdName, volumeName: volumeName,
+            devicePath: devicePath, mountPoint: mountPoint, mountedAt: Date(),
+            backend: .macFUSELocal, mediaRegistryID: mediaRegistryID)
+        do {
+            try mountedVolumesStore.add(intent)
+        } catch {
+            logger.error("NTFS local mount intent could not be saved: \(error.localizedDescription)")
+            try? alertStore.record(volumeID: mountFailureAlertID(for: bsdName),
+                volumeName: volumeName, key: .alertNTFSMountFailed,
+                args: [volumeName, "Could not save disk recovery information"])
+            return .notStarted
+        }
+        logger.info("NTFS local FSKit preparation started: device=\(devicePath) -> mountPoint=\(mountPoint)")
+        let prepareRequest = NTFSHelperRequest(
+            action: intercepted ? .prepareInterceptedLocalMount : .prepareLocalMount,
+            devicePath: devicePath, mountPoint: mountPoint, volumeName: volumeName,
+            expectedMediaRegistryID: mediaRegistryID)
+        var prepared = helperClient.prepareLocalMount(prepareRequest)
+        if retryHelperStartup && prepared.0.message.contains("could not connect") {
+            // The installer can return before the new daemon starts listening.
+            for _ in 0..<5 {
+                Thread.sleep(forTimeInterval: 0.5)
+                prepared = helperClient.prepareLocalMount(prepareRequest)
+                if prepared.0.success || !prepared.0.message.contains("could not connect") { break }
+            }
+        }
+        let (preparation, descriptor) = prepared
+        var localResponse = preparation
+        if preparation.success, let descriptor {
+            localResponse = localMountRunner(descriptor, NTFSDriverPaths.localNTFS3GPath,
+                                             mountPoint, volumeName)
+            close(descriptor)
+        } else if preparation.success {
+            localResponse = NTFSHelperResponse(success: false, message: "No NTFS device descriptor received")
+        }
+        if localResponse.success && localResponse.mountSource == nil {
+            localResponse = NTFSHelperResponse(success: false,
+                message: NTFSLocalMountRunner.unconfirmedMountMessage)
+        }
+        if localResponse.success, let source = localResponse.mountSource {
+            let volume = NTFSVolume(bsdName: bsdName, volumeName: volumeName,
+                devicePath: devicePath, mountPoint: mountPoint, mountedAt: Date(),
+                backend: .macFUSELocal, mountSource: source,
+                mediaRegistryID: mediaRegistryID)
+            do {
+                try mountedVolumesStore.add(volume)
+            } catch {
+                // A live writer must remain claimed even if its record cannot
+                // be persisted. Releasing here could permit a native mount.
+                claimHeld = false
+                retainedLocalClaims[bsdName] = RetainedLocalClaim(
+                    mountPoint: mountPoint, mediaRegistryID: mediaRegistryID,
+                    source: source)
+                logger.error("NTFS local mount record could not be saved: \(error.localizedDescription)")
+                return .handled
+            }
+            claimHeld = false // Keep the DA claim until this mount is gone.
+            try? alertStore.resolve(volumeID: Self.onboardingAlertID)
+            resolveMountFailureAlert(for: bsdName)
+            logger.info("NTFS local FSKit mount succeeded: \(devicePath) -> \(mountPoint)")
+            refreshApprovalState()
+            return .mounted
+        } else {
+            markMountFailed(bsdName)
+            logger.warning("NTFS local FSKit mount failed: \(CommandResult.redacted(localResponse.message))")
+            recordMountFailure(localResponse, bsdName: bsdName, volumeName: volumeName)
+            if localResponse.message.hasPrefix(NTFSLocalMountRunner.unkillableDriverMessage) ||
+               localResponse.message.hasPrefix(NTFSLocalMountRunner.unconfirmedMountMessage) ||
+               localResponse.message.hasPrefix(NTFSLocalMountRunner.timedOutDriverMessage) ||
+               NTFSLocalMountRunner.isLocalFSKitMount(at: mountPoint) {
+                // The driver may still own the partition. Do not expose it
+                // through the native NTFS driver at the same time.
+                claimHeld = false
+                retainedLocalClaims[bsdName] = RetainedLocalClaim(
+                    mountPoint: mountPoint, mediaRegistryID: mediaRegistryID,
+                    source: localMountSource(mountPoint))
+                logger.warning("NTFS disk \(bsdName) remains claimed until its local mount is gone")
+                return .handled
+            }
+            try? mountedVolumesStore.remove(bsdName: bsdName)
+            releaseLocalDisk(bsdName)
+            claimHeld = false
+            if !NTFSLocalMountRunner.isLocalFSKitMount(at: mountPoint) {
+                removeOwnMountFolder(mountPoint)
+                restoreSystemMount(bsdName: bsdName, mediaRegistryID: mediaRegistryID)
+            }
+            return .handled
         }
     }
 
@@ -408,13 +485,15 @@ public final class NTFSAutoMountService {
         if !keepRecord { try? mountedVolumesStore.remove(bsdName: bsdName) }
         debouncer.clear(bsdName: bsdName)
         failedBsdNames.remove(bsdName)
-        reconcileInactiveLocalMounts()
+        approvalState?.diskDisappeared(bsdName: bsdName)
+        reconcileInactiveLocalMounts() // ends with refreshApprovalState()
     }
 
     /// A local FSKit mount appears as a synthetic disk. Finder Eject removes
     /// that disk, not the underlying NTFS BSD name, so reconcile every disk
     /// disappearance against the recorded mount source.
     public func reconcileInactiveLocalMounts() {
+        defer { refreshApprovalState() }
         for (bsdName, var claim) in retainedLocalClaims {
             if let observedID = diskIdentity(bsdName), observedID != claim.mediaRegistryID {
                 retainedLocalClaims.removeValue(forKey: bsdName)
@@ -502,13 +581,84 @@ public final class NTFSAutoMountService {
         }
     }
 
-    public func hasActiveLocalMounts() -> Bool {
-        guard let volumes = try? mountedVolumesStore.load() else { return false }
-        return volumes.contains { volume in
-            guard volume.backend == .macFUSELocal else { return false }
-            let source = NTFSLocalMountRunner.localMountSource(
-                at: volume.mountPoint, ownedBy: getuid())
-            return source != nil && (volume.mountSource == nil || source == volume.mountSource)
+    /// Why rule 4 forbids a read-write mount right now, or nil when it allows one.
+    private func takeoverBlocker() -> String? {
+        guard let approvalState else { return nil }
+        if !isAppSessionActive() {
+            approvalState.setSessionActive(false)
+            return "the App session has ended"
+        }
+        return approvalState.allowsReadWriteTakeover ? nil : "the App session is inactive or quitting"
+    }
+
+    /// Why an intercepted disk cannot be mounted read-write right now, or nil when it can.
+    /// Installing is left to the already-mounted path, which can show its prompts safely.
+    private func interceptedMountBlocker() -> String? {
+        guard localFSKitAvailability?() ?? useLocalFSKit else { return "local FSKit is unavailable" }
+        guard ((try? settingsStore.load()) ?? AppSettings()).autoMountNTFSReadWrite else { return "auto-mount is disabled" }
+        guard driverInstaller.isHelperInstalled(expectedBuild: bundledInstallerPaths.bundleBuild) else {
+            return "the helper is not installed for this build"
+        }
+        return nil
+    }
+
+    /// Pushes what the approval callback needs to know: whether we can intercept at all, and
+    /// which disks already have a live read-write mount of ours.
+    public func refreshApprovalState() {
+        guard let approvalState else { return }
+        let settings = (try? settingsStore.load()) ?? AppSettings()
+        let ready = settings.autoMountNTFSReadWrite
+            && (localFSKitAvailability?() ?? useLocalFSKit)
+            && driverInstaller.isHelperInstalled(expectedBuild: bundledInstallerPaths.bundleBuild)
+        var live: [String: UInt64?] = [:]
+        for volume in ((try? mountedVolumesStore.load()) ?? []).filter(isLiveReadWriteMount) where live[volume.bsdName] == nil {
+            // FUSE-T records carry no media ID; fall back to the disk's current one.
+            live[volume.bsdName] = .some(volume.mediaRegistryID ?? diskIdentity(volume.bsdName))
+        }
+        approvalState.setInterceptionReady(ready)
+        approvalState.setReadWriteActive(live)
+    }
+
+    /// The helper created this folder (user-owned, mode 0700) for the failed mount, and `/Volumes` is
+    /// root-owned, so only the helper can remove it. Left behind, the system's read-only mount would
+    /// land at "<name> 1". Best effort: the restore runs whatever the reply.
+    private func removeOwnMountFolder(_ mountPoint: String) {
+        let response = helperClient.send(NTFSHelperRequest(action: .removeMountFolder, mountPoint: mountPoint))
+        if !response.success {
+            logger.info("Could not remove the NTFS mount folder \(mountPoint): \(CommandResult.redacted(response.message))")
+        }
+    }
+
+    /// Spec 6.4: every `diskutil mount` must be allowed through the approval callback first.
+    private func restoreSystemMount(bsdName: String, mediaRegistryID: UInt64?) {
+        let allowedMedia = approvalState == nil ? nil : (mediaRegistryID ?? diskIdentity(bsdName))
+        NTFSSystemMountRestore.run(bsdName: bsdName,
+            armAllowOnce: { approvalState?.allowOnce(bsdName: bsdName, mediaRegistryID: allowedMedia) },
+            commandRunner: commandRunner, sleep: sleep, logger: logger,
+            failureContext: "Could not restore the system mount of \(bsdName)")
+    }
+
+    private func markMountFailed(_ bsdName: String) {
+        failedBsdNames.insert(bsdName)
+        approvalState?.markFailed(bsdName)
+    }
+
+    /// A stale notice (for example "hibernated, read-only") must not outlive a later successful mount.
+    private func resolveMountFailureAlert(for bsdName: String) {
+        guard let alertID = mountFailureAlertIDs[bsdName] else { return }
+        try? alertStore.resolve(volumeID: alertID)
+    }
+
+    /// A hibernated volume is refused read-write by design, not broken: tell the user it stays
+    /// read-only and how to fix it in Windows, instead of showing the generic failure.
+    private func recordMountFailure(_ response: NTFSHelperResponse, bsdName: String, volumeName: String) {
+        if response.isHibernated == true {
+            try? alertStore.record(volumeID: mountFailureAlertID(for: bsdName),
+                volumeName: volumeName, key: .alertNTFSHibernatedReadOnly, args: [volumeName])
+        } else {
+            try? alertStore.record(volumeID: mountFailureAlertID(for: bsdName),
+                volumeName: volumeName, key: .alertNTFSMountFailed,
+                args: [volumeName, response.message])
         }
     }
 
@@ -518,15 +668,6 @@ public final class NTFSAutoMountService {
         }
         let newID = UUID()
         mountFailureAlertIDs[bsdName] = newID
-        return newID
-    }
-
-    private func hibernationRecoveredAlertID(for bsdName: String) -> UUID {
-        if let existing = hibernationRecoveredAlertIDs[bsdName] {
-            return existing
-        }
-        let newID = UUID()
-        hibernationRecoveredAlertIDs[bsdName] = newID
         return newID
     }
 }

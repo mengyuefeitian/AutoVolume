@@ -57,6 +57,9 @@ public enum NTFSDiskClassifier {
 
     public static func isOwnedByOurDriver(mountedFileSystemName: String?) -> Bool {
         guard let mountedFileSystemName else { return false }
-        return mountedFileSystemName.lowercased().contains("fusefs_ntfs")
+        // FUSE-T mounts report "fusefs_ntfs". The local macFUSE/FSKit mount appears as a synthetic disk whose
+        // statfs type is "macfuse"; DiskArbitration reports no volume kind for it (verified on a live mount).
+        let kind = mountedFileSystemName.lowercased()
+        return kind.contains("fusefs_ntfs") || kind.contains("macfuse")
     }
 }

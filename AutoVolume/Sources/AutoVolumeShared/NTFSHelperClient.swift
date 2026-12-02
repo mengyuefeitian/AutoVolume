@@ -31,7 +31,7 @@ public struct NTFSHelperClient: NTFSHelperClientProtocol {
     /// Reads the JSON reply one byte at a time so a following SCM_RIGHTS frame
     /// cannot be consumed by an ordinary stream read before recvmsg sees it.
     public func prepareLocalMount(_ request: NTFSHelperRequest) -> (NTFSHelperResponse, Int32?) {
-        guard request.action == .prepareLocalMount else {
+        guard [.prepareLocalMount, .prepareInterceptedLocalMount].contains(request.action) else {
             return (NTFSHelperResponse(success: false, message: "invalid local NTFS request"), nil)
         }
         let clientSocket = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -140,15 +140,47 @@ public struct NTFSHelperClient: NTFSHelperClientProtocol {
             return NTFSHelperResponse(success: false, message: "failed to write request")
         }
 
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        let bytesRead = read(clientSocket, &buffer, buffer.count)
-        guard bytesRead > 0 else {
+        let reply: Data
+        switch Self.readReplyLine(from: clientSocket) {
+        case .line(let data):
+            reply = data
+        case .empty:
             return NTFSHelperResponse(success: false, message: "no response from NTFSPrivilegedHelper")
+        case .tooLarge:
+            return NTFSHelperResponse(success: false, message: "response from NTFSPrivilegedHelper too large")
         }
 
-        guard let response = try? NTFSHelperWireFormat.decodeResponse(Data(buffer[0..<bytesRead])) else {
+        guard let response = try? NTFSHelperWireFormat.decodeResponse(reply) else {
             return NTFSHelperResponse(success: false, message: "failed to decode response")
         }
         return response
+    }
+
+    /// Upper bound on one reply; a larger one is treated as a failed response.
+    static let maxReplyBytes = 1_048_576
+
+    enum ReplyRead: Equatable {
+        case line(Data)
+        case empty
+        case tooLarge
+    }
+
+    /// Reads until the trailing newline or the peer closes. A reply can span several
+    /// reads (a long `busyProcesses` list does). Only used by `send`, where nothing
+    /// follows the reply; `prepareLocalMount` reads byte-wise so the SCM_RIGHTS frame
+    /// after its reply is left for `recvmsg`. A read error or timeout ends the read
+    /// with whatever arrived, which then fails to decode unless it is a complete reply.
+    static func readReplyLine(from socket: Int32) -> ReplyRead {
+        var reply = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let bytesRead = read(socket, &buffer, buffer.count)
+            if bytesRead < 0 && errno == EINTR { continue }
+            guard bytesRead > 0 else { break }
+            reply.append(contentsOf: buffer[0..<bytesRead])
+            guard reply.count <= maxReplyBytes else { return .tooLarge }
+            if buffer[bytesRead - 1] == 0x0A { break }
+        }
+        return reply.isEmpty ? .empty : .line(reply)
     }
 }

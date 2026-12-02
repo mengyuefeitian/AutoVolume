@@ -50,12 +50,16 @@ public enum NTFSLocalMountRunner {
                 }
             }
         }
-        func failure(_ message: String) -> NTFSHelperResponse {
+        func failure(_ message: String, exitCode: Int32? = nil) -> NTFSHelperResponse {
             drainDriverError()
             let details = String(decoding: driverError, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            let isHibernated = exitCode.map {
+                NTFSMountFailureClassifier.classify(exitCode: $0, stderr: details) == .hibernated
+            }
             return NTFSHelperResponse(success: false,
-                                      message: details.isEmpty ? message : "\(message): \(details)")
+                                      message: details.isEmpty ? message : "\(message): \(details)",
+                                      isHibernated: isHibernated)
         }
         var actions: posix_spawn_file_actions_t? = nil
         guard posix_spawn_file_actions_init(&actions) == 0 else {
@@ -103,8 +107,11 @@ public enum NTFSLocalMountRunner {
             drainDriverError()
             let result = waitpid(pid, &status, WNOHANG)
             if result == pid {
-                guard (status & 0x7f) == 0, ((status >> 8) & 0xff) == 0 else {
-                    return failure("Local NTFS driver exited with status \(status)")
+                let exitedNormally = (status & 0x7f) == 0
+                let exitCode = (status >> 8) & 0xff
+                guard exitedNormally, exitCode == 0 else {
+                    return failure("Local NTFS driver exited with status \(status)",
+                                   exitCode: exitedNormally ? exitCode : nil)
                 }
                 didExit = true
                 break

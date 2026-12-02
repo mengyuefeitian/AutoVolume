@@ -54,6 +54,9 @@ log("listening on \(socketPath)")
 
 let mountPlanner = NTFSMountPlanner(ntfs3gPath: NTFSDriverPaths.ntfs3gExecutablePath)
 let commandRunner = ProcessCommandRunner(timeout: 30)
+/// Short, separate bound for the quit-time busy check: the client waits at most
+/// 60 seconds for any reply, and an lsof that cannot finish means "not confirmed idle".
+let openFilesRunner = ProcessCommandRunner(timeout: 4)
 
 // Tracks every mount point currently served by our ntfs-3g processes so the `log stream`
 // subprocess below (started after the first successful mount) can be stopped once the
@@ -87,7 +90,13 @@ func isStillAMountPoint(_ path: String) -> Bool {
 /// Only a mount created by this helper may receive the forced-unmount fallback.
 /// A path under /Volumes alone is not proof of ownership.
 func isOurFUSETMountPoint(_ path: String) -> Bool {
-    guard mountedNTFSMountPoints.contains(path) else { return false }
+    mountedNTFSMountPoints.contains(path) && isFUSETMountByStatfs(path)
+}
+
+/// statfs-only FUSE-T ownership check. It survives a helper restart (unlike
+/// `mountedNTFSMountPoints`), so the quit-time actions use it. It must never gate
+/// a forced unmount on its own.
+func isFUSETMountByStatfs(_ path: String) -> Bool {
     guard var mounted = NTFSLocalMountRunner.mountEntry(at: path) else { return false }
     let source = withUnsafeBytes(of: mounted.f_mntfromname) {
         String(cString: $0.bindMemory(to: CChar.self).baseAddress!)
@@ -230,6 +239,78 @@ func isPlausibleDiskDevicePath(_ devicePath: String) -> Bool {
     return range == devicePath.startIndex..<devicePath.endIndex
 }
 
+/// Never reports idle unless lsof confirmed it; see `NTFSHelperResponse.listOpenFiles(from:)`.
+func listOpenFiles(mountPoint: String) -> NTFSHelperResponse {
+    let result: CommandResult
+    do {
+        result = try openFilesRunner.run(mountPlanner.openFilesPlan(mountPoint: mountPoint))
+    } catch {
+        log("lsof for \(mountPoint) could not run: \(error.localizedDescription)")
+        return NTFSHelperResponse(success: false, message: error.localizedDescription)
+    }
+    let response = NTFSHelperResponse.listOpenFiles(from: result)
+    log("lsof \(mountPoint): exitCode=\(result.exitCode) confirmed=\(response.success) processes=\(response.busyProcesses?.count ?? -1)")
+    return response
+}
+
+/// Removes a mount folder this helper created for `userID`, and nothing else. Every check is made
+/// relative to an FD for `/Volumes` with a single-component name, so no path component can be
+/// swapped for a symlink, and the final component is never followed:
+/// - a direct child of `/Volumes` (`directChildNameUnderVolumes`),
+/// - a real directory (`AT_SYMLINK_NOFOLLOW`), owned by `userID`, mode exactly 0700 (how this helper
+///   creates it; FUSE-T folders are root-owned 0755 and are never touched),
+/// - on the same device as `/Volumes`: a mounted volume shows its own root on another device,
+/// - empty: `unlinkat(AT_REMOVEDIR)` refuses a non-empty directory or a mount point (EBUSY).
+/// Never unmounts or forces anything. Returns true when the folder is gone afterwards.
+@discardableResult
+func removeOwnedEmptyMountFolder(_ mountPoint: String, userID: uid_t) -> Bool {
+    guard let name = NTFSHelperRequestValidator.directChildNameUnderVolumes(mountPoint) else { return false }
+    let volumesFD = open("/Volumes", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard volumesFD >= 0 else { return false }
+    defer { close(volumesFD) }
+    var volumes = stat()
+    guard fstat(volumesFD, &volumes) == 0 else { return false }
+    var folder = stat()
+    guard fstatat(volumesFD, name, &folder, AT_SYMLINK_NOFOLLOW) == 0 else { return errno == ENOENT }
+    guard (folder.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
+          folder.st_uid == userID,
+          folder.st_mode & 0o777 == 0o700,
+          folder.st_dev == volumes.st_dev else {
+        log("kept mount folder \(mountPoint): not an empty folder of ours")
+        return false
+    }
+    guard unlinkat(volumesFD, name, AT_REMOVEDIR) == 0 else {
+        let removeErrno = errno
+        if removeErrno == ENOENT { return true }
+        log("kept mount folder \(mountPoint): \(String(cString: strerror(removeErrno)))")
+        return false
+    }
+    log("removed mount folder \(mountPoint)")
+    return true
+}
+
+/// Quit-time unmount: one plain `diskutil unmount`. There is deliberately no forced
+/// fallback here; a busy volume must stay mounted. On success our own empty folder is removed,
+/// so the system's read-only mount of the disk gets the plain name, not "<name> 1".
+func unmountGracefully(mountPoint: String, userID: uid_t) -> NTFSHelperResponse {
+    let result: CommandResult
+    do {
+        result = try commandRunner.run(mountPlanner.gracefulUnmountPlan(mountPoint: mountPoint))
+    } catch {
+        log("graceful unmount of \(mountPoint) could not run: \(error.localizedDescription)")
+        return NTFSHelperResponse(success: false, message: error.localizedDescription)
+    }
+    let success = result.exitCode == 0 || !isStillAMountPoint(mountPoint)
+    log("graceful unmount \(mountPoint): \(success ? "success" : "failed (\(result.stderr))") exitCode=\(result.exitCode)")
+    if success, mountedNTFSMountPoints.remove(mountPoint) != nil, mountedNTFSMountPoints.isEmpty {
+        stopNTFSLogStreamIfRunning()
+    }
+    if success {
+        removeOwnedEmptyMountFolder(mountPoint, userID: userID)
+    }
+    return NTFSHelperResponse(success: success, message: success ? "" : result.stderr)
+}
+
 func handle(clientSocket: Int32) {
     defer { close(clientSocket) }
     setSocketTimeouts(clientSocket, seconds: 5)
@@ -288,13 +369,13 @@ func handle(clientSocket: Int32) {
         }
 
         switch request.action {
-        case .prepareLocalMount:
+        case .prepareLocalMount, .prepareInterceptedLocalMount:
             guard isSignedNTFSAgentPeer(socket: clientSocket),
                   let devicePath = request.devicePath,
                   let expectedMediaRegistryID = request.expectedMediaRegistryID,
                   isPlausibleDiskDevicePath(devicePath),
                   consoleUserUID() == uid else {
-                log("rejected local NTFS preparation: unsigned peer, invalid device or changed session")
+                log("rejected local NTFS preparation (\(request.action)): unsigned peer, invalid device or changed session")
                 respond(NTFSHelperResponse(success: false, message: "unauthorized local NTFS request"), on: clientSocket)
                 return
             }
@@ -302,20 +383,16 @@ func handle(clientSocket: Int32) {
                 let descriptor = try prepareLocalNTFSDescriptor(
                     devicePath: devicePath, mountPoint: mountPoint, userID: uid,
                     expectedMediaRegistryID: expectedMediaRegistryID,
-                    commandRunner: commandRunner)
+                    commandRunner: commandRunner,
+                    deviceIsMounted: request.action == .prepareLocalMount)
                 defer { close(descriptor) }
                 respond(NTFSHelperResponse(success: true), on: clientSocket)
                 try NTFSDescriptorTransfer.send(fd: descriptor, on: clientSocket)
-                log("prepared local NTFS descriptor for \(devicePath) -> \(mountPoint)")
+                log("prepared local NTFS descriptor (\(request.action)) for \(devicePath) -> \(mountPoint)")
             } catch {
-                log("local NTFS preparation failed for \(devicePath): \(error.localizedDescription)")
+                log("local NTFS preparation (\(request.action)) failed for \(devicePath): \(error.localizedDescription)")
                 if !isStillAMountPoint(mountPoint) {
-                    var folder = stat()
-                    if lstat(mountPoint, &folder) == 0,
-                       (folder.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
-                       folder.st_uid == uid, folder.st_mode & 0o777 == 0o700 {
-                        _ = rmdir(mountPoint)
-                    }
+                    removeOwnedEmptyMountFolder(mountPoint, userID: uid)
                 }
                 respond(NTFSHelperResponse(success: false, message: error.localizedDescription), on: clientSocket)
             }
@@ -351,7 +428,9 @@ func handle(clientSocket: Int32) {
             let mountDurationMs = (DispatchTime.now().uptimeNanoseconds - mountStart) / 1_000_000
             log("ntfs-3g args=\(mountPlan.arguments) exitCode=\(mountResult.exitCode) stdout=\(mountResult.stdout) stderr=\(mountResult.stderr) duration_ms=\(mountDurationMs)")
 
-            if NTFSMountFailureClassifier.classify(exitCode: mountResult.exitCode, stderr: mountResult.stderr) == .hibernated {
+            let isHibernated = NTFSMountFailureClassifier.classify(
+                exitCode: mountResult.exitCode, stderr: mountResult.stderr) == .hibernated
+            if isHibernated {
                 // Never discard a Windows hibernation session without the user's
                 // explicit decision. The caller restores the system's read-only
                 // mount after this failed read-write attempt.
@@ -392,7 +471,8 @@ func handle(clientSocket: Int32) {
                 // actually mounted there (non-empty/busy), so this is safe either way.
                 rmdir(mountPoint)
             }
-            respond(NTFSHelperResponse(success: success, message: mountResult.stderr), on: clientSocket)
+            respond(NTFSHelperResponse(success: success, message: mountResult.stderr,
+                                       isHibernated: success ? nil : isHibernated), on: clientSocket)
         case .unmountLocal:
             guard isSignedNTFSAgentPeer(socket: clientSocket) else {
                 respond(NTFSHelperResponse(success: false, message: "unauthorized local NTFS unmount"), on: clientSocket)
@@ -407,6 +487,43 @@ func handle(clientSocket: Int32) {
             let result = try commandRunner.run(mountPlanner.forceUnmountOwnedMountPlan(mountPoint: mountPoint))
             respond(NTFSHelperResponse(success: result.exitCode == 0 || !isStillAMountPoint(mountPoint),
                 message: result.stderr), on: clientSocket)
+        case .listOpenFiles, .unmountGraceful:
+            guard isSignedNTFSAgentPeer(socket: clientSocket), consoleUserUID() == uid else {
+                log("rejected \(request.action) for \(mountPoint): unsigned peer or changed session")
+                respond(NTFSHelperResponse(success: false, message: "unauthorized local NTFS request"), on: clientSocket)
+                return
+            }
+            let isOwned: Bool
+            if let source = request.mountSource {
+                isOwned = isOwnedLocalFSKitMountPoint(mountPoint, userID: uid, source: source)
+            } else {
+                isOwned = isFUSETMountByStatfs(mountPoint)
+            }
+            guard isOwned else {
+                log("rejected \(request.action) for \(mountPoint): not one of our NTFS mounts")
+                respond(NTFSHelperResponse(success: false, message: "not one of our NTFS mounts"), on: clientSocket)
+                return
+            }
+            if request.action == .listOpenFiles {
+                respond(listOpenFiles(mountPoint: mountPoint), on: clientSocket)
+            } else {
+                respond(unmountGracefully(mountPoint: mountPoint, userID: uid), on: clientSocket)
+            }
+        case .removeMountFolder:
+            // Same authorization as the quit-time actions. Only an empty folder of ours that is not a
+            // mount point can go; anything else is left alone and reported as a failure.
+            guard isSignedNTFSAgentPeer(socket: clientSocket), consoleUserUID() == uid else {
+                log("rejected \(request.action) for \(mountPoint): unsigned peer or changed session")
+                respond(NTFSHelperResponse(success: false, message: "unauthorized local NTFS request"), on: clientSocket)
+                return
+            }
+            guard !isStillAMountPoint(mountPoint) else {
+                log("kept mount folder \(mountPoint): something is mounted there")
+                respond(NTFSHelperResponse(success: false, message: "mount folder is in use"), on: clientSocket)
+                return
+            }
+            let removed = removeOwnedEmptyMountFolder(mountPoint, userID: uid)
+            respond(NTFSHelperResponse(success: removed, message: removed ? "" : "mount folder was kept"), on: clientSocket)
         case .unmount:
             let unmountStart = DispatchTime.now().uptimeNanoseconds
             var result = try commandRunner.run(mountPlanner.unmountReadOnlyPlan(mountPoint: mountPoint))
@@ -428,13 +545,7 @@ func handle(clientSocket: Int32) {
                 if mountedNTFSMountPoints.isEmpty {
                     stopNTFSLogStreamIfRunning()
                 }
-                var folder = stat()
-                if lstat(mountPoint, &folder) == 0,
-                   (folder.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
-                   folder.st_uid == uid,
-                   folder.st_mode & 0o777 == 0o700 {
-                    _ = rmdir(mountPoint)
-                }
+                removeOwnedEmptyMountFolder(mountPoint, userID: uid)
             }
             respond(NTFSHelperResponse(success: success, message: result.stderr), on: clientSocket)
         case .checkFullDiskAccess:

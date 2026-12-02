@@ -17,6 +17,19 @@ public struct NTFSMountPlanner {
         CommandPlan(executable: "/sbin/umount", arguments: ["-f", mountPoint])
     }
 
+    /// Quit-time unmount. It must never force: a busy volume stays mounted so no
+    /// in-flight write is cut off. Do not add `-f` or `force` here.
+    public func gracefulUnmountPlan(mountPoint: String) -> CommandPlan {
+        CommandPlan(executable: "/usr/sbin/diskutil", arguments: ["unmount", mountPoint])
+    }
+
+    /// Lists processes with files open on the volume. `-b` avoids kernel calls that can
+    /// block on a stuck mount, `-w` drops warnings, and `+c 0` keeps command names
+    /// untruncated so the busy-process filter can match names like `mds_stores`.
+    public func openFilesPlan(mountPoint: String) -> CommandPlan {
+        CommandPlan(executable: "/usr/sbin/lsof", arguments: ["-w", "-b", "+c", "0", "-F", "pc", mountPoint])
+    }
+
     public static func isOurFUSETMount(fileSystem: String, source: String) -> Bool {
         fileSystem == "nfs" && source.hasPrefix("fuse-t:/")
     }
