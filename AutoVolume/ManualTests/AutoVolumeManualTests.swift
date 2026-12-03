@@ -814,6 +814,46 @@ func testTimedCommandKillsAProcessThatOutlivesItsTimeout() throws {
     try expect(ok?.exitCode == 0 && ok?.stdout == "hi\n", "a fast command returns its output, got \(String(describing: ok))")
 }
 
+/// 1.1.0 froze the whole app: ~65 threads sat in `waitUntilExit`, the dispatch pool hit its 64-thread cap,
+/// so NSTask could never deliver the exit notification and every waiter hung for good. A burst of commands
+/// that all hit their timeout must not hold a pool thread each.
+func testTimedCommandBurstDoesNotStarveTheDispatchPool() throws {
+    let count = 150
+    let done = DispatchSemaphore(value: 0)
+    let lock = NSLock()
+    var nilResults = 0
+    for _ in 0..<count {
+        let thread = Thread {
+            let r = TimedCommand.run(executable: "/bin/sleep", arguments: ["30"], timeout: 0.5)
+            lock.lock(); if r == nil { nilResults += 1 }; lock.unlock()
+            done.signal()
+        }
+        thread.stackSize = 256 * 1024
+        thread.start()
+    }
+    var finished = 0
+    let deadline = Date().addingTimeInterval(25)
+    while finished < count, Date() < deadline {
+        if done.wait(timeout: .now() + 1) == .success { finished += 1 }
+    }
+    try expect(finished == count, "all \(count) timed-out commands must return; only \(finished) did")
+    try expect(nilResults == count, "every one reports nil, got \(nilResults)")
+    let ok = TimedCommand.run(executable: "/bin/echo", arguments: ["hi"], timeout: 5)
+    try expect(ok?.stdout == "hi\n", "the pool still works afterwards")
+}
+
+/// A loaded-but-dead Agent made 1.1.0 keep a corpse ("Keeping the running Agent") so nothing intercepted
+/// the next disk. Only a job that is actually running counts.
+func testLaunchctlPrintStateRecognisesARunningJobOnly() throws {
+    let running = "gui/501/com.autovolume.agent = {\n\tactive count = 1\n\tstate = running\n\tprogram = /x\n\tproperties = runatload\n}"
+    let exited = "gui/501/com.autovolume.agent = {\n\tstate = not running\n\tprogram = /x\n\tlast terminating signal = Killed: 9\n\tjob state = exited\n}"
+    let waiting = "gui/501/com.autovolume.agent = {\n\tstate = waiting\n}"
+    try expect(AgentLaunchState.isRunning(launchctlPrint: running), "state = running is running")
+    try expect(!AgentLaunchState.isRunning(launchctlPrint: exited), "state = not running is not running")
+    try expect(!AgentLaunchState.isRunning(launchctlPrint: waiting), "waiting is not running")
+    try expect(!AgentLaunchState.isRunning(launchctlPrint: ""), "no output is not running")
+}
+
 /// The agent mounts with nobody watching, so the alert it records is all the user ever sees. For the real
 /// failure in the report the raw "Permission denied" gave no hint that the path was the problem.
 func testAgentEngineExplainsAnNFSPermissionDenied() throws {
@@ -5399,6 +5439,8 @@ let tests: [(String, () throws -> Void)] = [
     ("NFS diagnosis separates local from server permission", testNFSDiagnosisSeparatesLocalPermissionFromServerPermission),
     ("NFS diagnosis messages in every language", testNFSDiagnosisMessagesExistInEveryLanguage),
     ("TimedCommand kills a process past its timeout", testTimedCommandKillsAProcessThatOutlivesItsTimeout),
+    ("TimedCommand burst does not starve the dispatch pool", testTimedCommandBurstDoesNotStarveTheDispatchPool),
+    ("launchctl print state recognises a running job only", testLaunchctlPrintStateRecognisesARunningJobOnly),
     ("AgentEngine explains an NFS permission denied", testAgentEngineExplainsAnNFSPermissionDenied),
     ("AgentEngine keeps raw text for unrelated NFS errors", testAgentEngineKeepsRawTextForUnrelatedNFSErrors),
     ("NFS diagnosis blames the mount point only outside home", testNFSDiagnosisOnlyBlamesTheMountPointWhenItIsOutsideTheHomeFolder),

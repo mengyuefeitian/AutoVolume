@@ -145,6 +145,7 @@ SHARED_SOURCES=(
   Sources/AutoVolumeShared/NTFSQuitCoordinator.swift \
   Sources/AutoVolumeShared/NTFSQuitChannel.swift \
   Sources/AutoVolumeShared/NTFSQuitPrompt.swift \
+  Sources/AutoVolumeShared/AgentLaunchState.swift \
   Sources/AutoVolumeShared/UpdateFeeds.swift \
   Sources/AutoVolumeShared/NFSExports.swift \
   Sources/AutoVolumeShared/ModalAlertWindowLevelGuard.swift

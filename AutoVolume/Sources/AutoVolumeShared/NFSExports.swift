@@ -8,17 +8,20 @@ public enum TimedCommand {
     /// (64 KB) is not mistaken for a hang.
     final class Collector: @unchecked Sendable {
         private(set) var data = Data()
-        private let finished = DispatchGroup()
+        private let finished = DispatchSemaphore(value: 0)
 
+        /// Reads on a dedicated thread, never a dispatch-pool one: a reader stuck behind a process that
+        /// cannot be killed would otherwise eat into the pool's 64-thread cap.
         init(reading handle: FileHandle) {
-            finished.enter()
-            DispatchQueue.global(qos: .utility).async { [self] in
+            let thread = Thread { [self] in
                 data = handle.readDataToEndOfFile()
-                finished.leave()
+                finished.signal()
             }
+            thread.stackSize = 256 * 1024
+            thread.start()
         }
 
-        /// Returns once the pipe has reached EOF (the process exited or was killed).
+        /// Returns once the pipe has reached EOF (the process exited or was killed), or after `timeout`.
         func wait(upTo timeout: TimeInterval) -> Data {
             _ = finished.wait(timeout: .now() + timeout)
             return data
@@ -26,6 +29,11 @@ public enum TimedCommand {
     }
 
     /// The command's result, or `nil` if it could not start or did not finish within `timeout`.
+    ///
+    /// Completion comes from `terminationHandler`, so no thread is parked in `waitUntilExit`. That matters:
+    /// a process stuck in the kernel (a `diskutil`/`df` on a dying FUSE volume) survives SIGKILL, and a
+    /// parked `waitUntilExit` per call leaked one dispatch-pool thread each time. At 64 the pool starved,
+    /// NSTask could no longer deliver exits, and the whole app froze (1.1.0).
     public static func run(executable: String, arguments: [String], timeout: TimeInterval) -> CommandResult? {
         let process = Process()
         let stdout = Pipe()
@@ -34,6 +42,8 @@ public enum TimedCommand {
         process.arguments = arguments
         process.standardOutput = stdout
         process.standardError = stderr
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
         do {
             try process.run()
         } catch {
@@ -42,22 +52,21 @@ public enum TimedCommand {
         let out = Collector(reading: stdout.fileHandleForReading)
         let err = Collector(reading: stderr.fileHandleForReading)
 
-        let exited = DispatchGroup()
-        exited.enter()
-        DispatchQueue.global(qos: .utility).async {
-            process.waitUntilExit()
-            exited.leave()
-        }
-        let timedOut = exited.wait(timeout: .now() + timeout) == .timedOut
+        var timedOut = exited.wait(timeout: .now() + timeout) == .timedOut
         if timedOut {
             process.terminate()
-            Thread.sleep(forTimeInterval: 0.2)
-            if process.isRunning {
+            if exited.wait(timeout: .now() + 0.2) == .timedOut {
                 kill(process.processIdentifier, SIGKILL)
+                // An unkillable process is abandoned rather than waited for.
+                _ = exited.wait(timeout: .now() + 0.5)
             }
         }
-        // Either way the pipes now reach EOF; join the readers so no file descriptor or thread is left
-        // behind, then release the handles.
+        if !process.isRunning, !timedOut {
+            // fall through with the real result
+        } else {
+            timedOut = true
+        }
+        // Either way the pipes normally reach EOF now; give the readers a moment, then release the handles.
         let stdoutData = out.wait(upTo: 1)
         let stderrData = err.wait(upTo: 1)
         try? stdout.fileHandleForReading.close()

@@ -63,8 +63,7 @@ enum LaunchAgentInstaller {
 
     private static func restartAgent(plistURL: URL) {
         let domain = "gui/\(getuid())"
-        if (hasActiveLocalNTFSMount() || hasLiveClaimMarker()),
-           runLaunchctl(arguments: ["print", "\(domain)/\(label)"]) {
+        if (hasActiveLocalNTFSMount() || hasLiveClaimMarker()), agentIsRunning() {
             AutoVolumeLogger.shared.info("Keeping the running Agent while a local NTFS disk is mounted")
             return
         }
@@ -72,6 +71,21 @@ enum LaunchAgentInstaller {
         _ = runLaunchctl(arguments: ["bootout", domain, plistURL.path])
         _ = runLaunchctl(arguments: ["bootstrap", domain, plistURL.path])
         _ = runLaunchctl(arguments: ["enable", "\(domain)/\(label)"])
+    }
+
+    private static func agentIsRunning() -> Bool {
+        guard let result = TimedCommand.run(
+            executable: "/bin/launchctl", arguments: ["print", "gui/\(getuid())/\(label)"], timeout: 5),
+              result.exitCode == 0 else { return false }
+        return AgentLaunchState.isRunning(launchctlPrint: result.stdout)
+    }
+
+    /// The Agent has no KeepAlive and can be killed mid-session; without it nothing intercepts the next
+    /// disk. Called periodically while the App runs.
+    static func reviveAgentIfDead() {
+        guard !agentIsRunning() else { return }
+        AutoVolumeLogger.shared.info("The Agent is not running; starting it")
+        installAndStart()
     }
 
     private static func hasActiveLocalNTFSMount() -> Bool {
@@ -104,18 +118,7 @@ enum LaunchAgentInstaller {
     }
 
     private static func runLaunchctl(arguments: [String]) -> Bool {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        process.arguments = arguments
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            process.waitUntilExit()
-            return process.terminationStatus == 0
-        } catch {
-            return false
-        }
+        TimedCommand.run(executable: "/bin/launchctl", arguments: arguments, timeout: 10)?.exitCode == 0
     }
 
     private static func xmlEscaped(_ value: String) -> String {

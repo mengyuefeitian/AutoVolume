@@ -99,7 +99,14 @@ struct AutoVolumeApp: App {
         DispatchQueue.global(qos: .utility).async {
             LaunchAgentInstaller.installAndStart()
         }
+        let watchdog = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        watchdog.schedule(deadline: .now() + 60, repeating: 60)
+        watchdog.setEventHandler { LaunchAgentInstaller.reviveAgentIfDead() }
+        watchdog.resume()
+        Self.agentWatchdog = watchdog
     }
+
+    private static var agentWatchdog: DispatchSourceTimer?
 
     var body: some Scene {
         Settings {
